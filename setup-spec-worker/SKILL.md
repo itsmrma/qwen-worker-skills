@@ -36,67 +36,84 @@ Inspect:
 
 ---
 
-## Step 2: Interactive Configuration Interview
+## Step 2: Interactive Setup Interview (Frontier Rounds)
 
-Present a compact summary of Step 1 findings (OS, detected Worker CLIs, detected verification commands, detected tracker/skills), then run the 7 configuration questions below.
+Present a compact summary of Step 1 findings (OS, detected Worker CLIs, detected verification commands, detected tracker/skills), then interview the user using a **design tree worked in rounds** (inspired by `grill-me`).
 
-- Use the Orchestrator's interactive multiple-choice question tool if available; otherwise present clean numbered lists.
-- Mark the detected default on every question with **(Recommended)** or **(Default)**.
-- **Always include an `Other (specify)` option** on every question.
-- Tell the user they may answer in shorthand (e.g., *"use all defaults except worker=opencode and concurrency=2"*) to speed through setup.
+### Core Interview Rules
 
-### Questions
+- **Facts are your job, never the user's**: never ask anything you could detect from the filesystem, git, `PATH`, or existing `.ai/worker.config.json`. Put only *decisions* to the user.
+- **Work in frontier rounds**: the *frontier* is the set of decisions whose prerequisites are already settled. Ask only the current frontier in each round; wait for the answers, reshape the tree, and ask the next round. Never dump downstream questions in the same round as a choice they depend on.
+- **Use the harness's built-in question tool when available**: if the environment provides an interactive structured question tool (e.g., `ask_question`, `AskUserQuestion`, or equivalent), **always use it** to present the current round's frontier. Put the recommended option first, prefixed with `(Recommended)`. Only add a manual `Other` option if the tool does not already provide a free-text input.
+- **Plain-text fallback (no built-in question tool)**: format the round exactly like this, wording each question so `"yes"` accepts the recommended answer:
 
-1. **Worker coding-agent CLI** *(annotate each preset with `[installed]` or `[not found]`)*:
+  ```markdown
+  ❓ **Q1** - **<question title>**: <question body with concrete choices>
+
+  ➡️ <your recommended answer>
+
+  ---
+
+  ❓ **Q2** - **<question title>**: <question body with concrete choices>
+
+  ➡️ <your recommended answer>
+  ```
+
+- **Respect shorthand**: if the user says *"use all defaults"*, *"yes to all"*, or *"use defaults except X"*, settle the remaining frontier branches immediately without asking extra rounds.
+
+### Design Tree & Frontier Rounds
+
+Adjust branches dynamically if Step 1 already narrowed an option (or if re-running setup with an existing `.ai/worker.config.json`).
+
+#### Round 1 — Core Choices (independent roots)
+
+1. **Worker coding-agent CLI** *(annotate each with `[installed]` or `[not found]`)*:
    - `qwen` — Qwen Code
    - `opencode` — OpenCode
    - `pi` — Pi Coding Agent
    - `claude` — Claude Code
    - `codex` — Codex CLI
    - `aider` — Aider
-   - Other (specify command/CLI)
+   - Custom CLI *(free-text)*
+2. **Ticket source**:
+   - Detected tracker from `docs/agents/issue-tracker.md` / GitHub Issues via `gh` *(Recommended when present)*
+   - Local Markdown (`TASKS.md`, `.scratch/<feature>/issues/`, or decomposed from a spec)
+   - Custom
+3. **Local runner script format** (generated in `.ai/scripts/`):
+   - Auto for current OS (`.sh` on Linux/macOS/WSL, `.ps1` on Windows) *(Recommended)*
+   - Cross-platform Node.js `.mjs` (zero-dependency)
+   - Cross-platform Python `.py` (zero-dependency)
 
-2. **Worker model & provider**:
+#### Round 2 — Worker & Delivery Details *(depends on Round 1)*
+
+4. **Worker model & provider** *(for the chosen CLI)*:
    - Use the CLI's existing saved default configuration *(Recommended)*
-   - Specify provider / model ID / base URL / API key env var name (e.g., NVIDIA NIM, OpenRouter, local OpenAI-compatible server) — freeform input
-   - Other (specify)
-
-3. **Ticket source**:
-   - Detected issue tracker from `docs/agents/issue-tracker.md` (if found) / GitHub Issues via `gh` *(Recommended when present)*
-   - Local Markdown (`TASKS.md`, `.scratch/<feature>/issues/`, or decomposed from a Markdown spec)
-   - Other (specify)
-
-4. **Worker concurrency (`max_concurrency`)**:
+   - Override provider / model / base URL / API key env var name *(free-text)*
+5. **Worker concurrency (`max_concurrency`)**:
    - `1` — Sequential *(Recommended for local GPUs or tight API rate limits)*
-   - `2` or `3` — Parallel across independent frontier tickets
-   - Other (specify positive integer)
-
-5. **Verification, TDD, Review strategy & Retry limit**:
-   - **Verification commands**: show the detected chain (e.g., `test`, `lint`, `typecheck`, `build`) and ask the user to confirm, edit, or skip.
-   - **TDD enforcement on Worker**:
-     - Only if the `tdd` skill is present *(Recommended)*
-     - Always enforce red → green vertical slices
-     - No
-     - Other (specify)
-   - **Review strategy**:
-     - Mechanical micro-gate per ticket + full final code review *(Recommended — lowest Orchestrator token usage)*
-     - Light diff review after each ticket + full final code review
-     - Other (specify)
-   - **Max Worker retries before Orchestrator fallback**: `2` *(Default)* / `1` / `3` / Other (specify)
-
+   - `2` — Parallel across independent frontier tickets
+   - `3` — Higher parallelism
 6. **Completion / Pull Request mode**:
    - `push-pr` — Push integration branch + open PR with `gh` *(Recommended when `gh` and GitHub remote are available)*
-   - `push-only` — Push integration branch only (open PR manually)
+   - `push-only` — Push integration branch only
    - `local-only` — Keep work locally on the integration branch
-   - Other (specify)
 
-7. **Local runner script format (generated in `.ai/scripts/`)**:
-   - Auto for current OS (`.sh` on Linux/macOS/WSL, `.ps1` on Windows) *(Recommended)*
-   - Zero-dependency Node.js `.mjs` (cross-platform; ideal for shared multi-OS repos or WSL)
-   - Zero-dependency Python `.py` (cross-platform)
-   - Other (specify)
+#### Round 3 — Verification & Quality Gates *(depends on project stack & Worker)*
 
-Wait for the user's answers before moving to Step 3.
+7. **Verification commands**: confirm, edit, or skip the detected chain (`test`, `lint`, `typecheck`, `build`).
+8. **TDD enforcement on Worker**:
+   - Only if the `tdd` skill is present *(Recommended)*
+   - Always enforce red → green vertical slices
+   - Never
+9. **Review strategy**:
+   - Mechanical micro-gate per ticket + full final code review (`final-only`) *(Recommended — lowest Orchestrator token usage)*
+   - Light diff review after each ticket + full final code review (`per-ticket-light`)
+10. **Max Worker retries before Orchestrator fallback**:
+    - `2` *(Recommended)*
+    - `1`
+    - `3`
+
+When the frontier is empty, print a compact summary of all settled decisions and confirm before proceeding to Step 3 (unless the user already confirmed defaults or asked to proceed straight away).
 
 ---
 
