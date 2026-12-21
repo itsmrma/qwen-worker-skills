@@ -1,0 +1,179 @@
+---
+name: implement-spec-worker
+description: Implement a spec and its ticket graph using an Orchestrator + External Worker architecture. Reads .ai/worker.config.json and delegates code generation to .ai/scripts/worker-runner.<ext> inside isolated git worktrees to minimize Orchestrator token usage while preserving planning, mechanical verification gates, and final code review.
+---
+
+# Implement Spec (External Worker)
+
+Implement an entire spec on a single **integration branch** by keeping architecture, planning, frontier scheduling, and code review in the **Orchestrator**, while delegating hands-on coding (and optional large-repo mapping) to the configured external **Worker** CLI.
+
+## Binding Token-Saving Rules
+
+Follow every rule below without exception:
+
+1. **Require local setup first**: read `.ai/worker.config.json` and verify the runner script at `runner.script` exists before doing any work. If either is missing, stop immediately and instruct the user to run `setup-spec-worker`.
+2. **Delegate all application code**: never write or edit application source files directly as Orchestrator, except under explicit fallback after a ticket exhausts `workflow.max_retries` Worker failures.
+3. **Zero raw logs in context**: rely exclusively on the compact JSON returned by the runner script. Read at most the **last 40 lines** of `.ai/logs/<id>.log` only when `worker_exit_code != 0`.
+4. **Compact pointer-based prompts**: keep every `.ai/prompts/<id>.md` under **35–40 lines**. Point to the spec, `.ai/PLAN.md`, exact in-scope files/modules, explicit non-goals, TDD requirement (if enabled), and the verification command. Never paste full specs or whole source files into prompts.
+5. **Diff-only review**: during review, inspect `git diff <base>...HEAD` (and untracked files if any). Avoid reading unmodified files unless strictly required to verify a contract or caller.
+
+---
+
+## Phase 1: Preflight & Planning (Orchestrator)
+
+1. **Load configuration**: read `.ai/worker.config.json` to get `runner.invoke`, `base_branch`, `ticket_source`, `verification`, `worker.supports_resume`, and `workflow` (`max_concurrency`, `tdd_mode`, `review_strategy`, `max_retries`, `completion_mode`).
+2. **Load spec & tickets**: resolve the spec and its ticket graph according to `ticket_source`:
+   - `tracker-doc`: read the tracker doc (e.g., `docs/agents/issue-tracker.md`) and follow its exact commands/conventions (GitHub Issues, GitLab Issues, `.scratch/<feature>/issues/`, or custom).
+   - `github-issues`: fetch the parent spec issue and linked sub-issues / blocking edges via `gh`.
+   - `local-markdown`: read `TASKS.md` or `.scratch/<feature>/issues/`.
+   - **Standalone fallback**: if the user supplied only a Markdown spec with no ticket list, decompose it into atomic, dependency-ordered tickets in `.ai/TASKS.md` and confirm the breakdown only if the spec has major ambiguities.
+   - If `GLOSSARY.md` or `docs/adr/` exist, note their paths for `.ai/PLAN.md` pointers.
+3. **Optional read-only codebase mapping (large repos only)**:
+   - If the repository is large and unmapped, delegate a single read-only pass to the Worker:
+     - Write a short prompt in `.ai/prompts/map-codebase.md` asking for a concise directory/module/entry-point/test-harness map in Markdown relevant to the spec.
+     - Invoke `<runner.invoke> run --ticket map-codebase --prompt .ai/prompts/map-codebase.md --readonly`.
+     - If `worker_exit_code == 0`, extract the map from `.ai/logs/map-codebase.log` into `.ai/MAP.md` (or read only the concise output), so you avoid scanning dozens of files yourself.
+4. **Write `.ai/PLAN.md`**: capture a tight execution plan containing:
+   - Spec pointer and integration branch name.
+   - Ticket dependency graph (IDs, blocking edges, and initial unblocked frontier).
+   - Key shared contracts, data shapes, seams, and invariants across tickets.
+   - Per-ticket file scope and explicit non-goals.
+   - Verification command(s) and domain doc pointers (`GLOSSARY.md`, `docs/adr/`, coding standards).
+5. **Create the integration branch**: branch cleanly from `base_branch` (e.g., `git checkout -b feat/<spec-slug> <base_branch>`). Confirm clean working tree before dispatching tickets.
+
+---
+
+## Phase 2: Ticket Execution (Delegated to Worker)
+
+Treat tickets as a **DAG (task graph)**, not a flat list. Continuously dispatch unblocked frontier tickets respecting `workflow.max_concurrency` (`1` = sequential; `> 1` = parallel independent frontier calls).
+
+### 2.1 Write a compact ticket prompt
+
+For each unblocked ticket `<id>`, write `.ai/prompts/<id>.md` (**strictly ≤ 35–40 lines**) with this structure:
+
+```markdown
+# Ticket <id>: <short title>
+
+## Pointers
+- Spec: <path or issue ref + relevant section heading>
+- Plan: .ai/PLAN.md (contracts, seams, and ticket <id> scope)
+- Domain / Standards: <GLOSSARY.md / docs/adr/ / CODING_STANDARDS.md if present>
+
+## Objective
+<2–4 concrete bullet points of required behavior and acceptance criteria>
+
+## Scope
+- Allowed files / modules: <exact paths or narrow globs>
+- Non-goals: <explicit exclusions; do not touch unrelated files>
+
+## Constraints
+- <If TDD enabled: Follow strict TDD red -> green vertical slices at public seams; one failing test, minimal implementation, repeat. Do not mock internals.>
+- Keep changes minimal and strictly within scope.
+- Run verification before finishing: `<verify command>`
+```
+
+Resolve TDD enablement from `workflow.tdd_mode`:
+- `always`: always include the TDD constraint.
+- `if-skill-present`: include the TDD constraint when a `tdd` skill exists in the workspace/environment.
+- `never`: omit the TDD constraint.
+
+### 2.2 Single runner call per ticket
+
+Invoke the runner once per ticket (it isolates the worktree, runs the Worker headlessly, and runs verification):
+
+```text
+<runner.invoke> run --ticket <id> --base <integration-branch> --prompt .ai/prompts/<id>.md
+```
+
+(Pass `--verify "<narrow-cmd>"` only if a ticket needs a ticket-specific command instead of `verification.default_command`.)
+
+### 2.3 Per-ticket micro-gate
+
+Inspect **only** the compact JSON printed by the runner:
+
+1. Check `worker_exit_code == 0`.
+2. Check `verify_exit_code == 0`.
+3. Check `changed_files`: every changed path must stay within the ticket's declared scope (plus tests/types directly required by that scope).
+4. If `workflow.review_strategy == "per-ticket-light"`, inspect `git diff <integration-branch>...worker/<id>` briefly to catch obvious spec mismatches or broken contracts; otherwise (`final-only`) skip per-ticket diff inspection to conserve Orchestrator tokens.
+
+### 2.4 On pass: merge and advance frontier
+
+1. Merge the ticket worktree onto the integration branch:
+   ```text
+   <runner.invoke> merge --ticket <id> --base <integration-branch>
+   ```
+2. If `merge` returns `status: "ok"`:
+   - Update ticket status according to `ticket_source` (e.g., mark resolved/in-progress in `.ai/TASKS.md`, `.scratch/`, or tracker comments as appropriate).
+   - Recompute the unblocked frontier and dispatch newly unblocked tickets.
+3. If `merge` returns `status: "conflict"`:
+   - Dispatch a focused conflict-resolution retry to the Worker listing only the conflicting files from `conflicts` and asking it to rebase cleanly onto `<integration-branch>` and re-run verification (counts toward `max_retries`), or resolve a trivial conflict directly as Orchestrator and re-run verification.
+
+### 2.5 On failure: targeted retry & fallback
+
+When `worker_exit_code != 0`, `verify_exit_code != 0`, or a scope/light-review violation occurs:
+
+1. **Gather minimal failure context**:
+   - If `verify_exit_code != 0`: use `verify_tail` from the JSON directly.
+   - If `worker_exit_code != 0`: read **only the last 40 lines** of `.ai/logs/<id>.log`.
+   - If scope violated: list the out-of-scope paths from `changed_files`.
+2. **Write `.ai/prompts/<id>-retry.md`** (≤ 30 lines): state only the exact failure output or scope violation and the concrete fix required.
+3. **Re-run Worker** up to `workflow.max_retries` times:
+   ```text
+   <runner.invoke> run --ticket <id> --base <integration-branch> --prompt .ai/prompts/<id>-retry.md [--session <session_id>]
+   ```
+   Include `--session <session_id>` only when `worker.supports_resume` is `true` and the previous JSON returned a non-null `session_id`.
+4. **Orchestrator fallback (after `max_retries` exhausted)**:
+   - If the failure reveals a **spec ambiguity** or conflicting requirements: pause and ask the user for clarification before guessing.
+   - Otherwise: intervene directly as Orchestrator inside `.ai/worktrees/<id>` on the minimal diff needed to pass verification, then run `merge`. Record the ticket ID and reason in your fallback list for the final report/PR body.
+
+---
+
+## Phase 3: Final Code Review & Fix Pass (Orchestrator → Worker)
+
+Once every ticket in the graph is merged onto `<integration-branch>`:
+
+1. **Run full diff review**:
+   - Confirm the diff is non-empty with `git diff --merge-base <base_branch>...HEAD` (plus any untracked files).
+   - If a `code-review` skill is available, invoke it against `<base_branch>` to run its two-axis review (Standards + Spec).
+   - Otherwise, review `git diff <base_branch>...HEAD` directly against:
+     - **Spec conformance**: missing requirements, subtle bugs, edge cases, cross-ticket integration gaps, scope creep.
+     - **Repo standards & maintainability**: documented coding standards (`CODING_STANDARDS.md`, `CONTRIBUTING.md`, `GLOSSARY.md`, ADRs) and structural smells (duplication, dead code, leaky abstractions, missing error handling).
+2. **Write `.ai/REVIEW.md`**: classify every finding strictly under one of three tags:
+   - `[BLOCKER]` — correctness bug, security issue, broken requirement, failing edge case, or broken contract.
+   - `[IMPORTANT]` — meaningful design/standards violation, missing test on a critical seam, or cross-ticket inconsistency.
+   - `[NIT]` — minor style or naming suggestion (non-blocking).
+
+   Format each item as:
+   `- [TAG] path/to/file:line — <concrete problem> → <expected fix>`
+
+3. **Delegate review fixes (only if `[BLOCKER]` or `[IMPORTANT]` exist)**:
+   - Write `.ai/prompts/review-fixes.md` (≤ 35 lines) pointing to `.ai/REVIEW.md`, instructing the Worker to fix **only `[BLOCKER]` and `[IMPORTANT]`** items, explicitly **ignore all `[NIT]` items**, and run the full verification suite.
+   - Run:
+     ```text
+     <runner.invoke> run --ticket review-fixes --base <integration-branch> --prompt .ai/prompts/review-fixes.md
+     ```
+   - Inspect **only** the fix diff (`git diff <integration-branch>...worker/review-fixes`) and the JSON verification result.
+   - Apply the same `max_retries` and Orchestrator fallback rules from Phase 2.5 if needed.
+   - Merge via `<runner.invoke> merge --ticket review-fixes --base <integration-branch>`.
+4. If no `[BLOCKER]` or `[IMPORTANT]` findings exist, skip the fix pass and run one final verification check on `<integration-branch>` if not already verified at HEAD.
+
+---
+
+## Phase 4: Cleanup & Completion / PR
+
+1. **Clean up worktrees and temporary prompts**:
+   ```text
+   <runner.invoke> cleanup
+   ```
+2. **Close or update tickets** per `ticket_source` (following `docs/agents/issue-tracker.md` conventions if configured, e.g., closing local `.scratch/` tickets or linking `Closes #...` in the PR body for GitHub/GitLab).
+3. **Prepare the completion summary / PR body** containing:
+   - Spec reference (path, URL, or issue number)
+   - Worker CLI & model used (from `.ai/worker.config.json`)
+   - Completed tickets list (with closing keywords when applicable)
+   - Any Orchestrator fallbacks handled (or `None`)
+   - Final code review outcome (`[BLOCKER]` / `[IMPORTANT]` counts resolved, `[NIT]` count noted)
+   - Final verification suite result
+4. **Execute `workflow.completion_mode`**:
+   - `push-pr`: push `<integration-branch>` to `origin` and open a Pull Request with `gh pr create --base <base_branch> --title "..." --body "..."`. Report the PR URL and stop immediately (do not poll remote CI).
+   - `push-only`: push `<integration-branch>` to `origin`, report the pushed branch, and print the ready-to-paste PR body.
+   - `local-only`: keep changes on `<integration-branch>`, report the branch name and commit range, and print the summary.
