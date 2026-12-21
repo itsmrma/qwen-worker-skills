@@ -70,11 +70,34 @@ Works both **standalone** and alongside existing engineering skill suites:
 
 ## Installation
 
-### Option 1: Install via the Agent Skills CLI
+### Option 1: Install via `npx skills` (Recommended)
+
+Interactive install — prompts you to choose **which skills** to install, **which coding agent(s)** to target (Claude Code, Cursor, OpenCode, Codex, Antigravity, Pi, etc.), and whether to install **globally** or **into the current project**:
 
 ```bash
-npx skills add itsmrma/qwen-worker-skills
+npx skills@latest add itsmrma/qwen-worker-skills
 ```
+
+Common flags:
+
+```bash
+# Install for a specific agent (e.g., claude-code, cursor, opencode, codex)
+npx skills@latest add itsmrma/qwen-worker-skills -a <agent>
+
+# Install globally (available across all projects)
+npx skills@latest add itsmrma/qwen-worker-skills -g
+
+# Install only one skill
+npx skills@latest add itsmrma/qwen-worker-skills --skill setup-spec-worker
+
+# List available skills without installing
+npx skills@latest add itsmrma/qwen-worker-skills --list
+
+# Update installed skills later
+npx skills@latest update
+```
+
+*(Note: when prompted to pick skills, make sure to include `setup-spec-worker` for first-time setup.)*
 
 ### Option 2: Manual install per Orchestrator
 
