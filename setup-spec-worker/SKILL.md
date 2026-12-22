@@ -112,6 +112,11 @@ Adjust branches dynamically if Step 1 already narrowed an option (or if re-runni
     - `2` *(Recommended)*
     - `1`
     - `3`
+11. **Default Worker timeout** *(stored as seconds in `workflow.default_timeout_sec`)*:
+    - `15 min` (`900` s) *(Recommended)*
+    - `30 min` (`1800` s)
+    - `1 hour` (`60 min` / `3600` s)
+    - Custom value in minutes *(free-text, convert to seconds)*
 
 When the frontier is empty, print a compact summary of all settled decisions and confirm before proceeding to Step 3 (unless the user already confirmed defaults or asked to proceed straight away).
 
