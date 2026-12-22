@@ -28,7 +28,8 @@ flowchart LR
 
 - **Orchestrator stays lean**: reads specs, builds `.ai/PLAN.md`, writes ≤ 40-line pointer prompts, checks a ≤ 20-line JSON status report per ticket, and reviews only `git diff <base>...HEAD` at the end.
 - **Worker does the heavy lifting**: runs headlessly in an isolated `.ai/worktrees/<id>` worktree, edits code, runs tests/linters, and absorbs noisy build/test loops in `.ai/logs/`.
-- **Deterministic fallback**: after `max_retries` failed attempts, the Orchestrator steps in directly on the minimal diff or asks you to resolve a spec ambiguity.
+- **Rate-limit circuit breaker**: classifies `failure_kind` (`rate_limit`, `quota_exhausted`, `auth`, `timeout`, `worker_error`, `verify_error`, `none`), shares cooldown/spacing state across runs in `.ai/rate-limit.json`, applies `Retry-After` + positive-jitter backoff, drops concurrency to `1` on 429s, and fails fast on quota/auth exhaustion.
+- **Deterministic fallback**: after `workflow.max_retries` failed attempts, the Orchestrator steps in directly on the minimal diff or asks you to resolve a spec ambiguity.
 
 ---
 
@@ -166,7 +167,8 @@ All runtime artifacts stay untracked via `.git/info/exclude`:
 
 ```text
 .ai/
-├── worker.config.json          # Interview answers, verified CLI flags, verify commands
+├── worker.config.json          # Interview answers, verified CLI flags, verify & rate-limit config
+├── rate-limit.json             # Shared cooldown, spacing & consecutive 429 counter (preserved on cleanup)
 ├── BRIEF.md                    # Goal, acceptance criteria & non-goals (from orchestrate-worker)
 ├── TASKS.md                    # Generated ticket DAG (from orchestrate-worker or standalone spec)
 ├── PLAN.md                     # Orchestrator's ticket DAG, contracts, and file scopes

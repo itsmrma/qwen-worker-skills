@@ -21,7 +21,7 @@ Follow every rule below without exception:
 
 ## Phase 1: Preflight & Planning (Orchestrator)
 
-1. **Load configuration**: read `.ai/worker.config.json` to get `runner.invoke`, `base_branch`, `ticket_source`, `verification`, `worker.supports_resume`, and `workflow` (`max_concurrency`, `tdd_mode`, `review_strategy`, `max_retries`, `completion_mode`).
+1. **Load configuration**: read `.ai/worker.config.json` to get `runner.invoke`, `base_branch`, `ticket_source`, `verification`, `worker.supports_resume`, `workflow` (`max_concurrency`, `tdd_mode`, `review_strategy`, `max_retries`, `completion_mode`), and `rate_limit` (`profile`, `min_dispatch_interval_sec`, `base_backoff_sec`, `max_backoff_sec`, `max_cooldown_wait_sec`, `max_retries`, `jitter_ratio`, `state_file`). If `rate_limit` is missing from an older config, assume `standard` defaults (`min_dispatch_interval_sec: 0`, `base_backoff_sec: 30`, `max_backoff_sec: 120`, `max_cooldown_wait_sec: 180`, `max_retries: 2`).
 2. **Load spec & tickets**: resolve the spec and its ticket graph according to `ticket_source`:
    - `tracker-doc`: read the tracker doc (e.g., `docs/agents/issue-tracker.md`) and follow its exact commands/conventions (GitHub Issues, GitLab Issues, `.scratch/<feature>/issues/`, or custom).
    - `github-issues`: fetch the parent spec issue and linked sub-issues / blocking edges via `gh`.
@@ -32,7 +32,8 @@ Follow every rule below without exception:
    - If the repository is large and unmapped, delegate a single read-only pass to the Worker:
      - Write a short prompt in `.ai/prompts/map-codebase.md` asking for a concise directory/module/entry-point/test-harness map in Markdown relevant to the spec.
      - Invoke `<runner.invoke> run --ticket map-codebase --prompt .ai/prompts/map-codebase.md --readonly`.
-     - If `worker_exit_code == 0`, extract the map from `.ai/logs/map-codebase.log` into `.ai/MAP.md` (or read only the concise output), so you avoid scanning dozens of files yourself.
+     - If `worker_exit_code == 0` and `failure_kind` is `"none"` (or absent on older runners), extract the map from `.ai/logs/map-codebase.log` into `.ai/MAP.md` (or read only the concise output), so you avoid scanning dozens of files yourself.
+     - If `failure_kind` is `quota_exhausted` or `auth`: stop immediately and report the block to the user. If `failure_kind` is `rate_limit`: skip optional mapping without retrying and proceed to Step 4.
 4. **Write `.ai/PLAN.md`**: capture a tight execution plan containing:
    - Spec pointer and integration branch name.
    - Ticket dependency graph (IDs, blocking edges, and initial unblocked frontier).
@@ -91,10 +92,14 @@ Invoke the runner once per ticket (it isolates the worktree, runs the Worker hea
 
 Inspect **only** the compact JSON printed by the runner:
 
-1. Check `worker_exit_code == 0`.
-2. Check `verify_exit_code == 0`.
-3. Check `changed_files`: every changed path must stay within the ticket's declared scope (plus tests/types directly required by that scope).
-4. If `workflow.review_strategy == "per-ticket-light"`, inspect `git diff <integration-branch>...worker/<id>` briefly to catch obvious spec mismatches or broken contracts; otherwise (`final-only`) skip per-ticket diff inspection to conserve Orchestrator tokens.
+1. Check `failure_kind` first:
+   - `"none"` (or absent with `worker_exit_code == 0` and `verify_exit_code == 0`): continue to scope check.
+   - `"rate_limit"`: follow the **Rate-limit circuit breaker** branch in Phase 2.5 (do **not** consume `workflow.max_retries`).
+   - `"quota_exhausted"` or `"auth"`: **stop immediately** per Phase 2.5 (no retry).
+   - `"verify_error"`, `"worker_error"`, or `"timeout"`: follow the **Targeted code/verify retry** branch in Phase 2.5.
+   - If `failure_kind` is absent (older runner) and `worker_exit_code != 0`, check the last 40 lines of `.ai/logs/<id>.log` for rate-limit/quota/auth markers before retrying, and recommend re-running `setup-spec-worker` to upgrade the runner.
+2. Check `changed_files`: every changed path must stay within the ticket's declared scope (plus tests/types directly required by that scope).
+3. If `workflow.review_strategy == "per-ticket-light"`, inspect `git diff <integration-branch>...worker/<id>` briefly to catch obvious spec mismatches or broken contracts; otherwise (`final-only`) skip per-ticket diff inspection to conserve Orchestrator tokens.
 
 ### 2.4 On pass: merge and advance frontier
 
@@ -108,9 +113,25 @@ Inspect **only** the compact JSON printed by the runner:
 3. If `merge` returns `status: "conflict"`:
    - Dispatch a focused conflict-resolution retry to the Worker listing only the conflicting files from `conflicts` and asking it to rebase cleanly onto `<integration-branch>` and re-run verification (counts toward `max_retries`), or resolve a trivial conflict directly as Orchestrator and re-run verification.
 
-### 2.5 On failure: targeted retry & fallback
+### 2.5 On failure: circuit breaker, targeted retry & fallback
 
-When `worker_exit_code != 0`, `verify_exit_code != 0`, or a scope/light-review violation occurs:
+Classify strictly by `failure_kind` (with the legacy 40-line log check when `failure_kind` is absent):
+
+#### A. Hard stops (`quota_exhausted` or `auth`) — fail fast, zero retries
+
+- Stop dispatching immediately, preserve `.ai/worktrees/<id>` and `.ai/rate-limit.json`, and report the exact ticket and error class to the user (never print secrets).
+- Do **not** retry and do **not** consume `workflow.max_retries`.
+
+#### B. Transient rate limits (`rate_limit`) — circuit breaker (separate from `workflow.max_retries`)
+
+1. **Drop concurrency to `1`**: stop launching any parallel frontier tickets until a Worker call returns `failure_kind` of `"none"` or `"verify_error"` (which resets `consecutive_429s` and closes the circuit).
+2. **Preserve prompt and avoid bloated sessions**: keep the existing worktree and original `.ai/prompts/<id>.md`. Do **not** write `<id>-retry.md` with a 429 trace, and **omit `--session`** so a large conversation does not immediately re-trigger TPM limits.
+3. **Check stop conditions before re-dispatching**: if `skipped_during_cooldown == true`, `consecutive_429s >= rate_limit.max_retries`, or `cooldown_until` is more than `rate_limit.max_cooldown_wait_sec` away:
+   - **Stop dispatching immediately** and record the event for the final summary.
+   - Report the ticket ID, `consecutive_429s`, `retry_after_sec`, and `cooldown_until`, and ask the user whether to wait and resume later, switch model/provider via `setup-spec-worker`, or let the Orchestrator finish the ticket.
+4. Otherwise (still under `rate_limit.max_retries` and within `rate_limit.max_cooldown_wait_sec`), re-dispatch the **same ticket with its original prompt** once; the runner automatically sleeps out `cooldown_until` + `min_dispatch_interval_sec` before spawning the Worker.
+
+#### C. Code, verification, timeout, or scope failures (`verify_error`, `worker_error`, `timeout`, or scope violation)
 
 1. **Gather minimal failure context**:
    - If `verify_exit_code != 0`: use `verify_tail` from the JSON directly.
@@ -122,7 +143,7 @@ When `worker_exit_code != 0`, `verify_exit_code != 0`, or a scope/light-review v
    <runner.invoke> run --ticket <id> --base <integration-branch> --prompt .ai/prompts/<id>-retry.md [--session <session_id>]
    ```
    Include `--session <session_id>` only when `worker.supports_resume` is `true` and the previous JSON returned a non-null `session_id`.
-4. **Orchestrator fallback (after `max_retries` exhausted)**:
+4. **Orchestrator fallback (after `workflow.max_retries` exhausted)**:
    - If the failure reveals a **spec ambiguity** or conflicting requirements: pause and ask the user for clarification before guessing.
    - Otherwise: intervene directly as Orchestrator inside `.ai/worktrees/<id>` on the minimal diff needed to pass verification, then run `merge`. Record the ticket ID and reason in your fallback list for the final report/PR body.
 
@@ -153,7 +174,7 @@ Once every ticket in the graph is merged onto `<integration-branch>`:
      <runner.invoke> run --ticket review-fixes --base <integration-branch> --prompt .ai/prompts/review-fixes.md
      ```
    - Inspect **only** the fix diff (`git diff <integration-branch>...worker/review-fixes`) and the JSON verification result.
-   - Apply the same `max_retries` and Orchestrator fallback rules from Phase 2.5 if needed.
+   - Apply the same Phase 2.5 rules (including `rate_limit` circuit breaker, `quota_exhausted`/`auth` fail-fast, `workflow.max_retries`, and Orchestrator fallback) if needed.
    - Merge via `<runner.invoke> merge --ticket review-fixes --base <integration-branch>`.
 4. If no `[BLOCKER]` or `[IMPORTANT]` findings exist, skip the fix pass and run one final verification check on `<integration-branch>` if not already verified at HEAD.
 
@@ -170,7 +191,7 @@ Once every ticket in the graph is merged onto `<integration-branch>`:
    - Spec reference (path, URL, or issue number)
    - Worker CLI & model used (from `.ai/worker.config.json`)
    - Completed tickets list (with closing keywords when applicable)
-   - Any Orchestrator fallbacks handled (or `None`)
+   - Any Orchestrator fallbacks handled (or `None`) and any rate-limit / circuit-breaker events
    - Final code review outcome (`[BLOCKER]` / `[IMPORTANT]` counts resolved, `[NIT]` count noted)
    - Final verification suite result
 4. **Execute `workflow.completion_mode`**:

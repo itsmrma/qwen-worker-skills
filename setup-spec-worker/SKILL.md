@@ -90,29 +90,33 @@ Adjust branches dynamically if Step 1 already narrowed an option (or if re-runni
    - Use the CLI's existing saved default configuration *(Recommended)*
    - Override provider / model / base URL / API key env var name *(free-text)*
 5. **Worker concurrency (`max_concurrency`)**:
-   - `1` — Sequential *(Recommended for local GPUs or tight API rate limits)*
+   - `1` — Sequential *(Recommended for local GPUs or strict/free-tier APIs such as NVIDIA NIM, Groq, or OpenRouter free)*
    - `2` — Parallel across independent frontier tickets
    - `3` — Higher parallelism
-6. **Completion / Pull Request mode**:
+6. **API rate-limit profile** *(protects against HTTP 429 / exponential-backoff storms)*:
+   - `standard` — Generous/paid APIs or local GPUs (`min_dispatch_interval_sec: 0`, `base_backoff_sec: 30`, `max_backoff_sec: 120`, `max_cooldown_wait_sec: 180`, `max_retries: 2`) *(Recommended for local or paid endpoints)*
+   - `strict` — Low-RPM / free-tier APIs like NVIDIA NIM, Groq, or OpenRouter free (`min_dispatch_interval_sec: 15`, `base_backoff_sec: 60`, `max_backoff_sec: 300`, `max_cooldown_wait_sec: 300`, `max_retries: 2`; pairs with `max_concurrency: 1`)
+   - `custom` — Override pacing, backoff, and cooldown cap values
+7. **Completion / Pull Request mode**:
    - `push-pr` — Push integration branch + open PR with `gh` *(Recommended when `gh` and GitHub remote are available)*
    - `push-only` — Push integration branch only
    - `local-only` — Keep work locally on the integration branch
 
 #### Round 3 — Verification & Quality Gates *(depends on project stack & Worker)*
 
-7. **Verification commands**: confirm, edit, or skip the detected chain (`test`, `lint`, `typecheck`, `build`).
-8. **TDD enforcement on Worker**:
+8. **Verification commands**: confirm, edit, or skip the detected chain (`test`, `lint`, `typecheck`, `build`).
+9. **TDD enforcement on Worker**:
    - Only if the `tdd` skill is present *(Recommended)*
    - Always enforce red → green vertical slices
    - Never
-9. **Review strategy**:
-   - Mechanical micro-gate per ticket + full final code review (`final-only`) *(Recommended — lowest Orchestrator token usage)*
-   - Light diff review after each ticket + full final code review (`per-ticket-light`)
-10. **Max Worker retries before Orchestrator fallback**:
+10. **Review strategy**:
+    - Mechanical micro-gate per ticket + full final code review (`final-only`) *(Recommended — lowest Orchestrator token usage)*
+    - Light diff review after each ticket + full final code review (`per-ticket-light`)
+11. **Max Worker retries before Orchestrator fallback**:
     - `2` *(Recommended)*
     - `1`
     - `3`
-11. **Default Worker timeout** *(stored as seconds in `workflow.default_timeout_sec`)*:
+12. **Default Worker timeout** *(stored as seconds in `workflow.default_timeout_sec`)*:
     - `15 min` (`900` s) *(Recommended)*
     - `30 min` (`1800` s)
     - `1 hour` (`60 min` / `3600` s)
@@ -130,14 +134,15 @@ Confirm the chosen `<worker-cli>`, `git`, the chosen script runtime (`node` for 
 
 ### 3.2 Inspect real CLI flags dynamically
 
-Run `<worker-cli> --help` (and its headless subcommand `--help` when applicable, such as `opencode run --help` or `codex exec --help`). Extract the **actual flags supported by the installed version** for these six capabilities:
+Run `<worker-cli> --help` (and its headless subcommand `--help` when applicable, such as `opencode run --help` or `codex exec --help`). Extract the **actual flags supported by the installed version** for these seven capabilities:
 
 1. **Headless / non-interactive prompt delivery**: positional argument, `-p`/`--prompt`/`--print`, subcommand (`run`/`exec`), stdin, or message file flag.
 2. **Non-interactive permissions / auto-approve**: e.g., `--approval-mode yolo`, `--auto`, `--permission-mode bypassPermissions`, `--full-auto`, `--yes-always`.
 3. **Read-only / safe inspection mode** (used by `--readonly` and smoke test): e.g., `--approval-mode plan`, `--tools read,grep,find,ls` / `--no-tools`, `--permission-mode plan`, or sandbox read-only flag.
-4. **Structured output**: `json` or `stream-json` flag (if available) to make `session_id` extraction deterministic.
+4. **Structured output**: `json` or `stream-json` flag (if available) to make `session_id` extraction and error classification deterministic.
 5. **Model / provider override**: flag syntax (e.g., `-m`, `--model`, `--provider`, `--openai-base-url`).
 6. **Session resume**: resume/session ID flag (e.g., `-r`, `--resume`, `-s`, `--session`, `--session-id`) — or record `supported: false` if absent.
+7. **Retry / backoff control**: any flag (or documented env var) that caps or disables the CLI's internal HTTP retries so internal retries never multiply with runner/Orchestrator retries. Record in `worker.flags.extra` **only** when confirmed by live `--help` output.
 
 Use the preset reference below **only as starting hints** — live `--help` output is always the source of truth:
 
@@ -221,9 +226,21 @@ Write a clean JSON configuration capturing all choices and dynamically verified 
     "max_retries": 2,
     "default_timeout_sec": 900,
     "completion_mode": "<push-pr|push-only|local-only>"
+  },
+  "rate_limit": {
+    "profile": "<standard|strict|custom>",
+    "min_dispatch_interval_sec": 0,
+    "base_backoff_sec": 30,
+    "max_backoff_sec": 120,
+    "max_cooldown_wait_sec": 180,
+    "max_retries": 2,
+    "jitter_ratio": 0.2,
+    "state_file": ".ai/rate-limit.json"
   }
 }
 ```
+
+When re-running setup and changing `worker.cli`, `model_override`, or `provider_override`, remove `.ai/rate-limit.json` before the smoke test so the new endpoint starts with a clean cooldown state.
 
 ### 4.2 Generate `.ai/scripts/worker-runner.<sh|ps1|mjs|py>`
 
@@ -243,18 +260,39 @@ Arguments:
 - `--readonly` *(optional flag)* — runs directly in the repository root without creating a worktree or branch, uses `worker.flags.readonly` (instead of `auto_approve`), and skips verification.
 
 Behavior:
-1. Unless `--readonly`, create or realign git worktree `.ai/worktrees/<id>` on branch `worker/<id>` starting at `<base>` (if the worktree already exists on a retry, keep its current uncommitted/committed progress instead of wiping it unless `--base` was reset explicitly; when creating fresh, use `git worktree add -B worker/<id> .ai/worktrees/<id> <base>`).
-2. Execute the Worker CLI inside the worktree (or repo root for `--readonly`) using the verified flags from `.ai/worker.config.json`, enforcing the timeout, and redirecting **all** Worker stdout and stderr to `.ai/logs/<id>.log` (append on retries with a clear separator, or write per-attempt log referenced in `log_file`).
-3. If `supports_resume` is true, extract `session_id` from the Worker's JSON/stream-json log (or `null` if unavailable).
-4. Unless `--readonly` or verification command is empty: run the verification command inside the worktree, redirecting stdout and stderr to `.ai/logs/<id>-verify.log`, and capture `verify_exit_code`.
+1. **Pre-launch rate-limit & spacing gate**: read `rate_limit` from `.ai/worker.config.json` (fall back to `standard` defaults if missing) and read `rate_limit.state_file` (default `.ai/rate-limit.json`, storing integer Unix epoch seconds for `last_launch_at_epoch` and `cooldown_until_epoch` so shell math stays portable across Linux/macOS/Windows, plus `consecutive_429s`, `last_failure_kind`, and `last_retry_after_sec`; treat missing/corrupt state as clean).
+   - Compute `remaining_cooldown = max(0, cooldown_until_epoch - now)` and `remaining_spacing = max(0, last_launch_at_epoch + min_dispatch_interval_sec - now)`; let `wait_sec = max(remaining_cooldown, remaining_spacing)`.
+   - If `wait_sec > max_cooldown_wait_sec`: skip launching the Worker and **do not** increment `consecutive_429s`. Emit the compact JSON report immediately with `worker_exit_code: -1`, `verify_exit_code: 0`, `failure_kind: "rate_limit"`, `skipped_during_cooldown: true`, `retry_after_sec: wait_sec`, `consecutive_429s`, and `cooldown_until` (ISO-8601 UTC or `null`).
+   - Otherwise, if `wait_sec > 0`: sleep `wait_sec` **before** starting the Worker `--timeout` clock. Re-check `.ai/rate-limit.json` after waking so a sibling worker's newly recorded 429 or launch pushes the wait forward (cap total waited seconds at `max_cooldown_wait_sec`, returning `skipped_during_cooldown: true` if exceeded).
+   - Just before launching the Worker, atomically record `last_launch_at_epoch = now` (post-sleep; write temp file + replace, guarded by a simple lockfile with stale-lock expiry when `max_concurrency > 1`).
+2. Unless `--readonly`, create or realign git worktree `.ai/worktrees/<id>` on branch `worker/<id>` starting at `<base>` (if the worktree already exists on a retry, keep its current uncommitted/committed progress instead of wiping it unless `--base` was reset explicitly; when creating fresh, use `git worktree add -B worker/<id> .ai/worktrees/<id> <base>`).
+3. Execute the Worker CLI inside the worktree (or repo root for `--readonly`) using the verified flags from `.ai/worker.config.json`, enforcing `--timeout`, capturing **only this attempt's** stdout and stderr into a temporary per-attempt log (e.g., `.ai/logs/<id>.attempt.log`), appending it to `.ai/logs/<id>.log` with a clear attempt separator, and deleting the temp file after classification.
+4. If `supports_resume` is true, extract `session_id` from the current attempt's JSON/stream-json log (or `null` if unavailable).
 5. Compute `changed_files` (array of modified + untracked repo-relative paths in the worktree compared to `<base>`, plus any committed changes on `worker/<id>`) and `diff_stat` (single-line `git diff --shortstat`). If `--readonly`, return `[]` and `""`.
-6. Print **strictly one compact JSON object** (≤ 20 lines) to stdout and nothing else:
+6. **Classify `failure_kind` on the current-attempt slice only** (never scan `.ai/logs/<id>-verify.log`, and never scan previous attempts). Prefer structured JSON error fields/status lines when available. Match in strict order:
+   - `quota_exhausted` (fail fast, no retry): `insufficient_quota`, `quota exhausted`, `billing_not_active`, `billing hard limit`, `credit balance is too low`, `out of credits`, `free tier limit`, `daily limit reached`, `monthly limit exceeded`, `account suspended`.
+   - `auth` (fail fast, no retry): `invalid_api_key`, `invalid api key`, `authentication failed`, `unauthorized`, HTTP `401`/`403` error lines.
+   - `rate_limit`: HTTP `429` in API/HTTP/error context (`HTTP/\d\.\d 429`, `status[:= ]*429`, `"code":\s*429`, `error.*429`), `too many requests`, `rate_limit_exceeded`, `rate limit exceeded`, `rate limited`, `ratelimiterror`, `rpm limit`, `tpm limit`, `tokens per min`, `requests per min`, `overloaded_error`, `service overloaded`, HTTP `529`, `resource_exhausted` (when not accompanied by billing/quota terms). On a **wall-clock timeout**, also classify as `rate_limit` if the attempt slice contains those markers or repeated SDK retry/backoff messages (`retrying request`, `backoff`, `retry-after`).
+   - `timeout`: wall-clock timeout without rate-limit markers.
+   - `worker_error`: any other non-zero `worker_exit_code`.
+   - Guard against false positives: when `worker_exit_code == 0`, set `failure_kind = "none"` if `--readonly` returned non-error content or if `changed_files` is non-empty (only scan `worker_exit_code == 0` when output is empty/error-only and matches `quota_exhausted`, `auth`, or `rate_limit`).
+7. **Update `.ai/rate-limit.json` atomically** (using the same lock helper):
+   - When `failure_kind == "rate_limit"`: increment `consecutive_429s`, parse `retry_after_sec` from the current-attempt slice if present (e.g., `Retry-After: <sec>` or `retry (again )?in <m>m<s>s`, ceil to integer, else `null`), compute `computed = min(max_backoff_sec, base_backoff_sec * 2^(consecutive_429s - 1))`, set `base_delay = max(retry_after_sec || 0, computed)`, and apply **positive-only jitter** `delay = ceil(base_delay * (1 + rand(0, jitter_ratio)))` so the runner never retries earlier than `Retry-After`. Set `cooldown_until_epoch = now + delay`.
+   - When `failure_kind == "none"` (the API call succeeded, even if verification fails next): reset `consecutive_429s = 0`, `cooldown_until_epoch = null`, `last_retry_after_sec = null`.
+   - When `failure_kind` is `quota_exhausted`, `auth`, `timeout`, or `worker_error`: update `last_failure_kind` without clearing an active `cooldown_until_epoch` set by a sibling worker.
+8. Unless `--readonly`, verification command is empty, or `failure_kind` is `rate_limit`, `quota_exhausted`, `auth`, or `timeout`: run the verification command inside the worktree, redirecting stdout and stderr to `.ai/logs/<id>-verify.log`, and capture `verify_exit_code`. If `worker_exit_code == 0` and `verify_exit_code != 0`, set `failure_kind = "verify_error"`.
+9. Print **strictly one compact JSON object** (≤ 20 lines) to stdout and nothing else:
 
 ```json
 {
   "ticket": "<id>",
   "worker_exit_code": 0,
   "verify_exit_code": 0,
+  "failure_kind": "none",
+  "retry_after_sec": null,
+  "consecutive_429s": 0,
+  "cooldown_until": null,
+  "skipped_during_cooldown": false,
   "session_id": "<id-or-null>",
   "worktree": ".ai/worktrees/<id>",
   "branch": "worker/<id>",
@@ -267,7 +305,7 @@ Behavior:
 
 - Set `verify_tail` to the **last 25 lines** of `.ai/logs/<id>-verify.log` **only when `verify_exit_code != 0`**; otherwise set `verify_tail` to `""`.
 - When `--readonly` is set, set `verify_exit_code` to `0`, `worktree` to `"."`, and `branch` to `""`.
-- Ensure the runner exits with `0` whenever it successfully emits the JSON report (so the Orchestrator parses `worker_exit_code` and `verify_exit_code` cleanly), and exits non-zero only on runner invocation/argument/infrastructure errors (still emitting JSON with an `error` field if possible).
+- Ensure the runner exits with `0` whenever it successfully emits the JSON report (so the Orchestrator parses `failure_kind`, `worker_exit_code`, and `verify_exit_code` cleanly), and exits non-zero only on runner invocation/argument/infrastructure errors (still emitting JSON with an `error` field if possible).
 
 #### 2. `merge`
 
@@ -287,7 +325,7 @@ Behavior:
 1. Remove all worktrees under `.ai/worktrees/`.
 2. Run `git worktree prune`.
 3. Delete merged temporary `worker/*` branches (report any unmerged `worker/*` branches without force-deleting them).
-4. Remove temporary prompt files in `.ai/prompts/`.
+4. Remove temporary prompt files in `.ai/prompts/` (preserve `.ai/rate-limit.json` so any active cooldown survives cleanup).
 5. Print compact JSON: `{"status":"ok","removed_worktrees":[...],"removed_branches":[...],"unmerged_branches":[...],"cleaned_prompts":true}`.
 
 ### 4.3 Run End-to-End Smoke Test
@@ -297,12 +335,15 @@ Behavior:
 2. Invoke the generated runner:
    `<runner.invoke> run --ticket smoke-test --prompt .ai/prompts/smoke-test.md --readonly --timeout 90`
 3. Verify:
-   - Runner printed valid compact JSON matching the schema.
-   - `worker_exit_code` is `0`.
+   - Runner printed valid compact JSON matching the schema (including `failure_kind`).
+   - `worker_exit_code` is `0` and `failure_kind` is `"none"`.
    - `.ai/logs/smoke-test.log` exists and contains an `OK` response (check only the tail if needed).
    - No interactive prompt hung or blocked execution.
 4. Remove `.ai/prompts/smoke-test.md` and `.ai/logs/smoke-test.log` after verification (or keep the log if troubleshooting a failure).
-5. If the smoke test fails, inspect `.ai/logs/smoke-test.log` (last 40 lines), fix the flag/config mismatch in `.ai/worker.config.json` and the runner script, and re-run once.
+5. Handle smoke-test failures by `failure_kind`:
+   - `rate_limit`: do **not** edit CLI flags and do **not** re-run immediately. Mark smoke test `WARN` with `retry_after_sec` / `cooldown_until` and tell the user to retry once the cooldown expires (or switch to a less restricted model/provider).
+   - `quota_exhausted` or `auth`: do **not** retry. Mark smoke test `FAIL`, report the error class (without printing secrets), and stop.
+   - `worker_error` or `timeout`: inspect `.ai/logs/smoke-test.log` (last 40 lines), fix the flag/config mismatch in `.ai/worker.config.json` and the runner script, and re-run once.
 
 ### 4.4 Report Summary
 
@@ -312,8 +353,9 @@ End with a concise status table and configuration summary:
 | --- | --- | --- |
 | Worker CLI & flags | OK / WARN / FAIL | `<cli> <version>`, resume supported: yes/no |
 | Credentials / Auth | OK / WARN / FAIL | Verified without printing secrets |
+| Rate-limit config | OK / WARN / FAIL | `<profile>`, interval `<N>`s, max retries `<M>`, max wait `<W>`s |
 | `.git/info/exclude` | OK / WARN / FAIL | `.ai/` excluded |
 | Runner script | OK / WARN / FAIL | `.ai/scripts/worker-runner.<ext>` |
-| Smoke test (`--readonly`) | OK / WARN / FAIL | Exit code & JSON schema check |
+| Smoke test (`--readonly`) | OK / WARN / FAIL | Exit code, `failure_kind`, & JSON schema check |
 
 Remind the user they can edit `.ai/worker.config.json` directly or re-run `setup-spec-worker` anytime, and that the project is now ready for `implement-spec-worker`.

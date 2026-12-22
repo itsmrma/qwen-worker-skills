@@ -22,14 +22,15 @@ You describe the outcome; the **Orchestrator** does lightweight discovery, settl
 
 ## Phase 1: Preflight & Lightweight Discovery
 
-1. **Load config**: read `.ai/worker.config.json` for `runner.invoke`, `base_branch`, `verification`, `worker`, and `workflow` (`max_concurrency`, `tdd_mode`, `review_strategy`, `max_retries`, `completion_mode`).
+1. **Load config**: read `.ai/worker.config.json` for `runner.invoke`, `base_branch`, `verification`, `worker`, `workflow` (`max_concurrency`, `tdd_mode`, `review_strategy`, `max_retries`, `completion_mode`), and `rate_limit` (if present; assume `standard` defaults otherwise).
 2. **Check git state**: confirm you are on a clean working tree (warn and stop if unrelated uncommitted changes would pollute the integration branch).
 3. **Targeted discovery**: inspect only the manifest, directory layout, and entry points relevant to the user's request.
    - Note any `GLOSSARY.md`, `docs/adr/`, or `CODING_STANDARDS.md` paths for pointer references.
    - If the repository is large and unfamiliar, run a single read-only Worker pass first:
      - Write a short prompt to `.ai/prompts/map-codebase.md` asking for a concise Markdown map of relevant modules, entry points, and test harness.
      - Run `<runner.invoke> run --ticket map-codebase --prompt .ai/prompts/map-codebase.md --readonly`.
-     - If `worker_exit_code == 0`, copy the concise map into `.ai/MAP.md` and point to it during planning.
+     - If `worker_exit_code == 0` and `failure_kind` is `"none"` (or absent on older runners), copy the concise map into `.ai/MAP.md` and point to it during planning.
+     - If `failure_kind` is `quota_exhausted` or `auth`: stop immediately and report the block to the user. If `failure_kind` is `rate_limit`: skip optional mapping without retrying and continue planning.
 
 ---
 
@@ -83,7 +84,7 @@ Present a compact summary table before dispatching any Worker:
 
 - Integration branch & `completion_mode`
 - Ticket list (ID, summary, `depends_on`, file scope)
-- Worker CLI, `max_concurrency`, and verification command
+- Worker CLI, `max_concurrency`, `rate_limit.profile` / pacing, and verification command
 
 Wait for a quick confirmation **before** running Workers, **unless**:
 - The user explicitly asked to proceed autonomously (e.g., *"go ahead"*, *"skip confirmation"*, *"vai diretto"*), **or**
@@ -101,8 +102,8 @@ git checkout -b <integration-branch> <base_branch>
 
 Hand off directly to **`implement-spec-worker` starting at Phase 2** (skip its Phase 1 planning since `.ai/BRIEF.md`, `.ai/TASKS.md`, `.ai/PLAN.md`, and `<integration-branch>` are already prepared):
 
-- **Execution (Phase 2 of `implement-spec-worker`)**: dispatch unblocked frontier tickets from `.ai/TASKS.md` via `<runner.invoke> run --ticket <id> --base <integration-branch> --prompt .ai/prompts/<id>.md` (with `.ai/BRIEF.md` as the spec pointer), enforce the JSON micro-gate (`worker_exit_code`, `verify_exit_code`, scope), merge via `merge`, and apply `max_retries` + Orchestrator fallback on failures.
+- **Execution (Phase 2 of `implement-spec-worker`)**: dispatch unblocked frontier tickets from `.ai/TASKS.md` via `<runner.invoke> run --ticket <id> --base <integration-branch> --prompt .ai/prompts/<id>.md` (with `.ai/BRIEF.md` as the spec pointer), enforce the JSON micro-gate (`failure_kind`, `worker_exit_code`, `verify_exit_code`, scope), merge via `merge`, and apply Phase 2.5's `rate_limit` circuit breaker, `quota_exhausted`/`auth` fail-fast, `workflow.max_retries`, and Orchestrator fallback on failures.
 - **Final Review (Phase 3 of `implement-spec-worker`)**: review `git diff <base_branch>...HEAD` (or invoke `code-review` if available), write `.ai/REVIEW.md` (`[BLOCKER]` / `[IMPORTANT]` / `[NIT]`), and dispatch one `review-fixes` pass only if `[BLOCKER]` or `[IMPORTANT]` findings exist.
 - **Close & PR (Phase 4 of `implement-spec-worker`)**: run `<runner.invoke> cleanup`, summarize the goal, tickets, fallbacks, review outcome, and verification status, then execute `workflow.completion_mode` (`push-pr`, `push-only`, or `local-only`). If `push-pr`, report the PR URL and stop immediately without polling remote CI.
 
-*(If `implement-spec-worker` is not installed in the current environment, follow the three bullets above using `.ai/worker.config.json` and the runner's `run` / `merge` / `cleanup` JSON contracts, keeping prompts ≤ 40 lines and never loading raw logs.)*
+*(If `implement-spec-worker` is not installed in the current environment, follow the three bullets above using `.ai/worker.config.json` and the runner's `run` / `merge` / `cleanup` JSON contracts, stopping immediately on `quota_exhausted`/`auth`, dropping concurrency to `1` and avoiding `--session` or code-retry churn on `rate_limit`, keeping prompts ≤ 40 lines, and never loading raw logs.)*
