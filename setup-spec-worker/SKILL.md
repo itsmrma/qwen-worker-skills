@@ -63,10 +63,22 @@ Present a compact summary of Step 1 findings (OS, detected Worker CLIs, detected
 
 ### Design Tree & Frontier Rounds
 
+First, present the **Default Workflow** that the skills use out of the box:
+
+1. **Entry point**: use `orchestrate-worker` (no spec) or `implement-spec-worker` (with spec/tickets).
+2. **Balanced ticket sizing**: split work into focused, balanced slices — avoid micro-ticket sprawl and avoid oversized tickets that overwhelm the local Worker (`workflow.ticket_sizing: "balanced"`).
+3. **Sequential, lean Orchestrator execution**: `workflow.max_concurrency: 1` with minimal Orchestrator intervention to save tokens.
+4. **Mandatory two-axis code review**: after all tickets merge, always run `code-review` (`Standards` + `Spec`) on `git diff <base_branch>...HEAD` (`workflow.mandatory_code_review: true`).
+5. **Worker-owned finding fixes**: delegate `[BLOCKER]`, `[IMPORTANT]`, and real-risk findings to the local Worker; the Orchestrator edits code only as an explicit fallback after retries are exhausted (`workflow.fix_findings_via_worker: true`).
+6. **Closure**: worktree cleanup + `push-pr` (respecting `workflow.completion_mode`).
+
 Adjust branches dynamically if Step 1 already narrowed an option (or if re-running setup with an existing `.ai/worker.config.json`).
 
-#### Round 1 — Core Choices (independent roots)
+#### Round 1 — Core Choices & Default Workflow (independent roots)
 
+0. **Default workflow** *(the 6-step summary above)*:
+   - Keep this default workflow as-is *(Recommended — balanced sizing, `max_concurrency: 1`, mandatory `Standards`+`Spec` review, Worker-owned fixes, cleanup + `push-pr`)*
+   - Customize workflow defaults *(specify which items to change — e.g., concurrency, ticket sizing, review mode, fix ownership, or completion mode — and confirm in Rounds 2–3)*
 1. **Worker coding-agent CLI** *(annotate each with `[installed]` or `[not found]`)*:
    - `qwen` — Qwen Code
    - `opencode` — OpenCode
@@ -84,20 +96,20 @@ Adjust branches dynamically if Step 1 already narrowed an option (or if re-runni
    - Cross-platform Node.js `.mjs` (zero-dependency)
    - Cross-platform Python `.py` (zero-dependency)
 
-#### Round 2 — Worker & Delivery Details *(depends on Round 1)*
+#### Round 2 — Worker & Delivery Details *(depends on Round 1; skip items already accepted via the default workflow unless customizing)*
 
 4. **Worker model & provider** *(for the chosen CLI)*:
    - Use the CLI's existing saved default configuration *(Recommended)*
    - Override provider / model / base URL / API key env var name *(free-text)*
-5. **Worker concurrency (`max_concurrency`)**:
-   - `1` — Sequential *(Recommended for local GPUs or strict/free-tier APIs such as NVIDIA NIM, Groq, or OpenRouter free)*
+5. **Worker concurrency (`max_concurrency`)** *(default `1` from the default workflow)*:
+   - `1` — Sequential *(Recommended for local GPUs, token-saving orchestration, or strict/free-tier APIs such as NVIDIA NIM, Groq, or OpenRouter free)*
    - `2` — Parallel across independent frontier tickets
    - `3` — Higher parallelism
 6. **API rate-limit profile** *(protects against HTTP 429 / exponential-backoff storms)*:
    - `standard` — Generous/paid APIs or local GPUs (`min_dispatch_interval_sec: 0`, `base_backoff_sec: 30`, `max_backoff_sec: 120`, `max_cooldown_wait_sec: 180`, `max_retries: 2`) *(Recommended for local or paid endpoints)*
    - `strict` — Low-RPM / free-tier APIs like NVIDIA NIM, Groq, or OpenRouter free (`min_dispatch_interval_sec: 15`, `base_backoff_sec: 60`, `max_backoff_sec: 300`, `max_cooldown_wait_sec: 300`, `max_retries: 2`; pairs with `max_concurrency: 1`)
    - `custom` — Override pacing, backoff, and cooldown cap values
-7. **Completion / Pull Request mode**:
+7. **Completion / Pull Request mode** *(default `push-pr` from the default workflow when `gh` + GitHub remote are available)*:
    - `push-pr` — Push integration branch + open PR with `gh` *(Recommended when `gh` and GitHub remote are available)*
    - `push-only` — Push integration branch only
    - `local-only` — Keep work locally on the integration branch
@@ -109,9 +121,9 @@ Adjust branches dynamically if Step 1 already narrowed an option (or if re-runni
    - Only if the `tdd` skill is present *(Recommended)*
    - Always enforce red → green vertical slices
    - Never
-10. **Review strategy**:
-    - Mechanical micro-gate per ticket + full final code review (`final-only`) *(Recommended — lowest Orchestrator token usage)*
-    - Light diff review after each ticket + full final code review (`per-ticket-light`)
+10. **Review strategy** *(mandatory two-axis `Standards` + `Spec` `code-review` on `git diff <base_branch>...HEAD` and Worker-owned fixes are enabled by default)*:
+    - Mechanical micro-gate per ticket + mandatory full final two-axis code review (`final-only`) *(Recommended — lowest Orchestrator token usage)*
+    - Light diff review after each ticket + mandatory full final two-axis code review (`per-ticket-light`)
 11. **Max Worker retries before Orchestrator fallback**:
     - `2` *(Recommended)*
     - `1`
@@ -220,9 +232,12 @@ Write a clean JSON configuration capturing all choices and dynamically verified 
     "default_command": "<combined verify command or empty string>"
   },
   "workflow": {
+    "ticket_sizing": "<balanced|fine|coarse>",
     "max_concurrency": 1,
     "tdd_mode": "<if-skill-present|always|never>",
     "review_strategy": "<final-only|per-ticket-light>",
+    "mandatory_code_review": true,
+    "fix_findings_via_worker": true,
     "max_retries": 2,
     "default_timeout_sec": 900,
     "completion_mode": "<push-pr|push-only|local-only>"
@@ -353,9 +368,10 @@ End with a concise status table and configuration summary:
 | --- | --- | --- |
 | Worker CLI & flags | OK / WARN / FAIL | `<cli> <version>`, resume supported: yes/no |
 | Credentials / Auth | OK / WARN / FAIL | Verified without printing secrets |
+| Default workflow | OK / WARN / FAIL | sizing `<ticket_sizing>`, `max_concurrency: <N>`, mandatory `Standards`+`Spec` review: `<true/false>`, Worker-owned fixes: `<true/false>`, cleanup + `<completion_mode>` |
 | Rate-limit config | OK / WARN / FAIL | `<profile>`, interval `<N>`s, max retries `<M>`, max wait `<W>`s |
 | `.git/info/exclude` | OK / WARN / FAIL | `.ai/` excluded |
 | Runner script | OK / WARN / FAIL | `.ai/scripts/worker-runner.<ext>` |
 | Smoke test (`--readonly`) | OK / WARN / FAIL | Exit code, `failure_kind`, & JSON schema check |
 
-Remind the user they can edit `.ai/worker.config.json` directly or re-run `setup-spec-worker` anytime, and that the project is now ready for `implement-spec-worker`.
+Remind the user they can edit `.ai/worker.config.json` directly or re-run `setup-spec-worker` anytime, and that the project is now ready for `orchestrate-worker` (no spec) or `implement-spec-worker` (with spec/tickets).

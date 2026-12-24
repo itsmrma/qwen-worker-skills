@@ -26,10 +26,21 @@ flowchart LR
     O -->|Final diff-only review| PR[Integration Branch / PR]
 ```
 
-- **Orchestrator stays lean**: reads specs, builds `.ai/PLAN.md`, writes ≤ 40-line pointer prompts, checks a ≤ 20-line JSON status report per ticket, and reviews only `git diff <base>...HEAD` at the end.
-- **Worker does the heavy lifting**: runs headlessly in an isolated `.ai/worktrees/<id>` worktree, edits code, runs tests/linters, and absorbs noisy build/test loops in `.ai/logs/`.
+- **Orchestrator stays lean**: reads specs, builds `.ai/PLAN.md`, writes ≤ 40-line pointer prompts, checks a ≤ 20-line JSON status report per ticket, and runs a mandatory two-axis diff review (`Standards` + `Spec`) on `git diff <base>...HEAD` at the end.
+- **Worker does the heavy lifting**: runs sequentially by default (`max_concurrency: 1`) in an isolated `.ai/worktrees/<id>` worktree, edits code, runs tests/linters, fixes review findings, and absorbs noisy build/test loops in `.ai/logs/`.
 - **Rate-limit circuit breaker**: classifies `failure_kind` (`rate_limit`, `quota_exhausted`, `auth`, `timeout`, `worker_error`, `verify_error`, `none`), shares cooldown/spacing state across runs in `.ai/rate-limit.json`, applies `Retry-After` + positive-jitter backoff, drops concurrency to `1` on 429s, and fails fast on quota/auth exhaustion.
 - **Deterministic fallback**: after `workflow.max_retries` failed attempts, the Orchestrator steps in directly on the minimal diff or asks you to resolve a spec ambiguity.
+
+## Default Workflow
+
+During `setup-spec-worker`, you are asked to confirm or customize this 6-step default workflow:
+
+1. **Entry point**: `orchestrate-worker` (no spec) or `implement-spec-worker` (with spec/tickets).
+2. **Balanced ticket sizing**: focused, balanced slices — avoid micro-ticket sprawl and oversized tickets that overwhelm a local Worker (`workflow.ticket_sizing: "balanced"`).
+3. **Sequential, lean execution**: `max_concurrency: 1` with minimal Orchestrator intervention to save tokens.
+4. **Mandatory two-axis code review**: after all tickets merge, always run `code-review` (`Standards` + `Spec`) on `git diff <base_branch>...HEAD`.
+5. **Worker-owned finding fixes**: delegate `[BLOCKER]`, `[IMPORTANT]`, and real-risk findings to the local Worker; Orchestrator edits code only as an explicit fallback after retries are exhausted.
+6. **Closure**: worktree cleanup + `push-pr` (respecting `workflow.completion_mode`).
 
 ---
 
