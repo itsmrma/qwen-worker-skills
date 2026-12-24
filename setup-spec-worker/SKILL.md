@@ -181,7 +181,7 @@ Ensure `.ai/` is listed in `.git/info/exclude` (create the file if missing; appe
 
 ## Step 4: Generate Local Files & Run Smoke Test
 
-Create directories `.ai/scripts/`, `.ai/logs/`, `.ai/prompts/`, and `.ai/worktrees/` as needed.
+All files created in this step stay strictly local to this repository inside the git-excluded `.ai/` directory (never modify global system services, system configs, or the tracked `.gitignore`). Create directories `.ai/scripts/`, `.ai/logs/`, `.ai/prompts/`, and `.ai/worktrees/` as needed.
 
 ### 4.1 Write `.ai/worker.config.json`
 
@@ -280,7 +280,7 @@ Behavior:
    - If `wait_sec > max_cooldown_wait_sec`: skip launching the Worker and **do not** increment `consecutive_429s`. Emit the compact JSON report immediately with `worker_exit_code: -1`, `verify_exit_code: 0`, `failure_kind: "rate_limit"`, `skipped_during_cooldown: true`, `retry_after_sec: wait_sec`, `consecutive_429s`, and `cooldown_until` (ISO-8601 UTC or `null`).
    - Otherwise, if `wait_sec > 0`: sleep `wait_sec` **before** starting the Worker `--timeout` clock. Re-check `.ai/rate-limit.json` after waking so a sibling worker's newly recorded 429 or launch pushes the wait forward (cap total waited seconds at `max_cooldown_wait_sec`, returning `skipped_during_cooldown: true` if exceeded).
    - Just before launching the Worker, atomically record `last_launch_at_epoch = now` (post-sleep; write temp file + replace, guarded by a simple lockfile with stale-lock expiry when `max_concurrency > 1`).
-2. Unless `--readonly`, create or realign git worktree `.ai/worktrees/<id>` on branch `worker/<id>` starting at `<base>` (if the worktree already exists on a retry, keep its current uncommitted/committed progress instead of wiping it unless `--base` was reset explicitly; when creating fresh, use `git worktree add -B worker/<id> .ai/worktrees/<id> <base>`).
+2. Unless `--readonly`, create or reuse git worktree `.ai/worktrees/<id>` on branch `worker/<id>` starting at `<base>` (if the worktree already exists on a retry, keep its current uncommitted/committed progress instead of wiping it; when creating fresh, use `git worktree add -b worker/<id> .ai/worktrees/<id> <base>` and refuse to force-reset an existing unmerged `worker/<id>` branch).
 3. Execute the Worker CLI inside the worktree (or repo root for `--readonly`) using the verified flags from `.ai/worker.config.json`, enforcing `--timeout`, capturing **only this attempt's** stdout and stderr into a temporary per-attempt log (e.g., `.ai/logs/<id>.attempt.log`), appending it to `.ai/logs/<id>.log` with a clear attempt separator, and deleting the temp file after classification.
 4. If `supports_resume` is true, extract `session_id` from the current attempt's JSON/stream-json log (or `null` if unavailable).
 5. Compute `changed_files` (array of modified + untracked repo-relative paths in the worktree compared to `<base>`, plus any committed changes on `worker/<id>`) and `diff_stat` (single-line `git diff --shortstat`). If `--readonly`, return `[]` and `""`.
@@ -337,11 +337,13 @@ Behavior:
 #### 3. `cleanup`
 
 Behavior:
-1. Remove all worktrees under `.ai/worktrees/`.
+1. For each worktree under `.ai/worktrees/`, check for uncommitted or untracked changes (`git -C <wt> status --porcelain`) and check whether its `worker/<id>` branch has unmerged commits relative to `<base>`.
+   - **Never force-remove (`--force`) and never discard uncommitted progress.** Skip any dirty worktree (and any worktree whose branch is unmerged), keep it intact for user inspection/recovery, and record it in `skipped_dirty_worktrees`.
+   - Remove only clean worktrees whose branch is already merged (or has no unique commits).
 2. Run `git worktree prune`.
-3. Delete merged temporary `worker/*` branches (report any unmerged `worker/*` branches without force-deleting them).
+3. Delete only merged temporary `worker/*` branches (report any unmerged `worker/*` branches without force-deleting them).
 4. Remove temporary prompt files in `.ai/prompts/` (preserve `.ai/rate-limit.json` so any active cooldown survives cleanup).
-5. Print compact JSON: `{"status":"ok","removed_worktrees":[...],"removed_branches":[...],"unmerged_branches":[...],"cleaned_prompts":true}`.
+5. Print compact JSON: `{"status":"ok","removed_worktrees":[...],"skipped_dirty_worktrees":[...],"removed_branches":[...],"unmerged_branches":[...],"cleaned_prompts":true}`.
 
 ### 4.3 Run End-to-End Smoke Test
 
