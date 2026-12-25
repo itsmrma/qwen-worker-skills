@@ -101,34 +101,37 @@ Adjust branches dynamically if Step 1 already narrowed an option (or if re-runni
 4. **Worker model & provider** *(for the chosen CLI)*:
    - Use the CLI's existing saved default configuration *(Recommended)*
    - Override provider / model / base URL / API key env var name *(free-text)*
-5. **Worker concurrency (`max_concurrency`)** *(default `1` from the default workflow)*:
-   - `1` — Sequential *(Recommended for local GPUs, token-saving orchestration, or strict/free-tier APIs such as NVIDIA NIM, Groq, or OpenRouter free)*
+5. **Worker capability profile (`worker.profile`)** *(tunes discovery, prompt density, ticket size, and timeout retries)*:
+   - `standard` — Cloud or large coding models (`ticket_sizing: "balanced"`, shell-first recon with optional `--readonly` Worker mapping on huge repos, start-ready prompts) *(Recommended for large/cloud models)*
+   - `local-small` — Small or local models such as Mistral Nano, Qwen 7B–32B, or Ollama/LM Studio/vLLM endpoints (`ticket_sizing: "fine"` targeting 1–3 files per ticket, strictly shell-first recon with Worker `map-codebase` disabled, self-contained start-ready prompts with direct-edit guardrails, narrow per-ticket `--verify`, fresh session on `timeout`; pairs with `max_concurrency: 1`) *(Recommended for small/local models)*
+6. **Worker concurrency (`max_concurrency`)** *(default `1` from the default workflow)*:
+   - `1` — Sequential *(Recommended for local GPUs, `local-small` models, token-saving orchestration, or strict/free-tier APIs such as NVIDIA NIM, Groq, or OpenRouter free)*
    - `2` — Parallel across independent frontier tickets
    - `3` — Higher parallelism
-6. **API rate-limit profile** *(protects against HTTP 429 / exponential-backoff storms)*:
+7. **API rate-limit profile** *(protects against HTTP 429 / exponential-backoff storms)*:
    - `standard` — Generous/paid APIs or local GPUs (`min_dispatch_interval_sec: 0`, `base_backoff_sec: 30`, `max_backoff_sec: 120`, `max_cooldown_wait_sec: 180`, `max_retries: 2`) *(Recommended for local or paid endpoints)*
    - `strict` — Low-RPM / free-tier APIs like NVIDIA NIM, Groq, or OpenRouter free (`min_dispatch_interval_sec: 15`, `base_backoff_sec: 60`, `max_backoff_sec: 300`, `max_cooldown_wait_sec: 300`, `max_retries: 2`; pairs with `max_concurrency: 1`)
    - `custom` — Override pacing, backoff, and cooldown cap values
-7. **Completion / Pull Request mode** *(default `push-pr` from the default workflow when `gh` + GitHub remote are available)*:
+8. **Completion / Pull Request mode** *(default `push-pr` from the default workflow when `gh` + GitHub remote are available)*:
    - `push-pr` — Push integration branch + open PR with `gh` *(Recommended when `gh` and GitHub remote are available)*
    - `push-only` — Push integration branch only
    - `local-only` — Keep work locally on the integration branch
 
 #### Round 3 — Verification & Quality Gates *(depends on project stack & Worker)*
 
-8. **Verification commands**: confirm, edit, or skip the detected chain (`test`, `lint`, `typecheck`, `build`).
-9. **TDD enforcement on Worker**:
-   - Only if the `tdd` skill is present *(Recommended)*
-   - Always enforce red → green vertical slices
-   - Never
-10. **Review strategy** *(mandatory two-axis `Standards` + `Spec` `code-review` on `git diff <base_branch>...HEAD` and Worker-owned fixes are enabled by default)*:
+9. **Verification commands**: confirm, edit, or skip the detected chain (`test`, `lint`, `typecheck`, `build`).
+10. **TDD enforcement on Worker**:
+    - Only if the `tdd` skill is present *(Recommended)*
+    - Always enforce red → green vertical slices
+    - Never
+11. **Review strategy** *(mandatory two-axis `Standards` + `Spec` `code-review` on `git diff <base_branch>...HEAD` and Worker-owned fixes are enabled by default)*:
     - Mechanical micro-gate per ticket + mandatory full final two-axis code review (`final-only`) *(Recommended — lowest Orchestrator token usage)*
     - Light diff review after each ticket + mandatory full final two-axis code review (`per-ticket-light`)
-11. **Max Worker retries before Orchestrator fallback**:
+12. **Max Worker retries before Orchestrator fallback**:
     - `2` *(Recommended)*
     - `1`
     - `3`
-12. **Default Worker timeout** *(stored as seconds in `workflow.default_timeout_sec`)*:
+13. **Default Worker timeout** *(stored as seconds in `workflow.default_timeout_sec`)*:
     - `15 min` (`900` s) *(Recommended)*
     - `30 min` (`1800` s)
     - `1 hour` (`60 min` / `3600` s)
@@ -146,7 +149,7 @@ Confirm the chosen `<worker-cli>`, `git`, the chosen script runtime (`node` for 
 
 ### 3.2 Inspect real CLI flags dynamically
 
-Run `<worker-cli> --help` (and its headless subcommand `--help` when applicable, such as `opencode run --help` or `codex exec --help`). Extract the **actual flags supported by the installed version** for these seven capabilities:
+Run `<worker-cli> --help` (and its headless subcommand `--help` when applicable, such as `opencode run --help` or `codex exec --help`). Extract the **actual flags supported by the installed version** for these eight capabilities:
 
 1. **Headless / non-interactive prompt delivery**: positional argument, `-p`/`--prompt`/`--print`, subcommand (`run`/`exec`), stdin, or message file flag.
 2. **Non-interactive permissions / auto-approve**: e.g., `--approval-mode yolo`, `--auto`, `--permission-mode bypassPermissions`, `--full-auto`, `--yes-always`.
@@ -155,6 +158,7 @@ Run `<worker-cli> --help` (and its headless subcommand `--help` when applicable,
 5. **Model / provider override**: flag syntax (e.g., `-m`, `--model`, `--provider`, `--openai-base-url`).
 6. **Session resume**: resume/session ID flag (e.g., `-r`, `--resume`, `-s`, `--session`, `--session-id`) — or record `supported: false` if absent.
 7. **Retry / backoff control**: any flag (or documented env var) that caps or disables the CLI's internal HTTP retries so internal retries never multiply with runner/Orchestrator retries. Record in `worker.flags.extra` **only** when confirmed by live `--help` output.
+8. **Tool / subagent / turn scoping (especially for `local-small`)**: any real flag that limits tool sprawl, disables exploration subagents, or caps runaway turns while keeping file editing and shell verification enabled (e.g., `--tools read,edit,write,bash` on `pi`, or a turn-cap / direct-agent flag if exposed). Record in `worker.flags.extra` **only** when confirmed by live `--help` output.
 
 Use the preset reference below **only as starting hints** — live `--help` output is always the source of truth:
 
@@ -200,6 +204,7 @@ Write a clean JSON configuration capturing all choices and dynamically verified 
   "worker": {
     "cli": "<binary>",
     "version": "<detected version>",
+    "profile": "<standard|local-small>",
     "headless_subcommand": [],
     "flags": {
       "prompt_mode": "<positional|flag|stdin|file>",
@@ -368,7 +373,7 @@ End with a concise status table and configuration summary:
 
 | Check | Status | Details |
 | --- | --- | --- |
-| Worker CLI & flags | OK / WARN / FAIL | `<cli> <version>`, resume supported: yes/no |
+| Worker CLI & flags | OK / WARN / FAIL | `<cli> <version>`, profile: `<standard|local-small>`, resume supported: yes/no |
 | Credentials / Auth | OK / WARN / FAIL | Verified without printing secrets |
 | Default workflow | OK / WARN / FAIL | sizing `<ticket_sizing>`, `max_concurrency: <N>`, mandatory `Standards`+`Spec` review: `<true/false>`, Worker-owned fixes: `<true/false>`, cleanup + `<completion_mode>` |
 | Rate-limit config | OK / WARN / FAIL | `<profile>`, interval `<N>`s, max retries `<M>`, max wait `<W>`s |

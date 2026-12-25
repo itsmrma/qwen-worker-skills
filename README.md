@@ -18,16 +18,17 @@ Splitting responsibilities cuts Orchestrator token consumption dramatically with
 
 ```mermaid
 flowchart LR
-    U[Spec + Tickets] --> O[Orchestrator Agent<br/>Plan · Frontier · Review]
-    O -->|≤40-line pointer prompt| R[Local Runner Script<br/>.ai/scripts/worker-runner]
+    U[Spec + Tickets] --> O[Orchestrator Agent<br/>Shell Recon · Plan · Review]
+    O -->|≤55-line start-ready prompt<br/>Map & contracts, not code| R[Local Runner Script<br/>.ai/scripts/worker-runner]
     R -->|Isolated git worktree<br/>Headless CLI| W[External Worker CLI<br/>Code · Tests · Fixes]
     W -->|All stdout/stderr -> .ai/logs/| R
     R -->|Compact JSON ≤20 lines| O
     O -->|Final diff-only review| PR[Integration Branch / PR]
 ```
 
-- **Orchestrator stays lean**: reads specs, builds `.ai/PLAN.md`, writes ≤ 40-line pointer prompts, checks a ≤ 20-line JSON status report per ticket, and runs a mandatory two-axis diff review (`Standards` + `Spec`) on `git diff <base>...HEAD` at the end.
-- **Worker does the heavy lifting**: runs sequentially by default (`max_concurrency: 1`) in an isolated `.ai/worktrees/<id>` worktree, edits code, runs tests/linters, fixes review findings, and absorbs noisy build/test loops in `.ai/logs/`.
+- **Orchestrator stays lean ("Map & contracts, not code")**: runs 1–2 cheap shell-first discovery commands once (`git ls-files` / `rg -n`), writes `.ai/PLAN.md` and ≤ 55–60 line **start-ready** prompts (exact target files/symbols, inline acceptance criteria, ≤ 1 exemplar file, short signatures — never implementation code), checks a ≤ 20-line JSON status report per ticket, and runs a mandatory two-axis diff review (`Standards` + `Spec`) on `git diff <base>...HEAD` at the end.
+- **Worker does the heavy lifting without wandering**: skips broad repo exploration/subagents, runs sequentially by default (`max_concurrency: 1`) in an isolated `.ai/worktrees/<id>` worktree, edits code, runs targeted per-ticket verification (`--verify`), fixes review findings, and absorbs noisy build/test loops in `.ai/logs/`.
+- **Small/local model profile (`worker.profile: "local-small"`)**: tunes the workflow for fast local models (e.g., Mistral Nano, Qwen 7B–32B, Ollama/LM Studio/vLLM) — disables Worker `map-codebase`, sizes focused 1–3 file tickets, uses narrow per-ticket `--verify`, checks CLI `--help` for tool/turn scoping flags, and starts fresh sessions (never resuming bloated loops) on `timeout` retries.
 - **Rate-limit circuit breaker**: classifies `failure_kind` (`rate_limit`, `quota_exhausted`, `auth`, `timeout`, `worker_error`, `verify_error`, `none`), shares cooldown/spacing state across runs in `.ai/rate-limit.json`, applies `Retry-After` + positive-jitter backoff, drops concurrency to `1` on 429s, and fails fast on quota/auth exhaustion.
 - **Deterministic fallback**: after `workflow.max_retries` failed attempts, the Orchestrator steps in directly on the minimal diff or asks you to resolve a spec ambiguity.
 
@@ -158,15 +159,15 @@ It will:
 **Option A — Starting from a spec (`implement-spec-worker`):**
 Provide a spec (Markdown file, issue number, or tracker link) and ask your Orchestrator to run `implement-spec-worker` (or invoke `/implement-spec-worker`):
 
-1. **Plan**: reads the spec + ticket graph, optionally runs a read-only codebase map via the Worker, writes `.ai/PLAN.md`, and creates an integration branch.
-2. **Execute**: dispatches unblocked frontier tickets via `worker-runner run` (respecting `max_concurrency`), enforces mechanical micro-gates, merges via `worker-runner merge`, and retries failures with minimal error context before falling back to the Orchestrator.
+1. **Plan**: reads the spec + ticket graph, runs 1–2 cheap shell-first discovery commands once (skipping Worker `map-codebase` under `local-small`), writes `.ai/PLAN.md` with exact target files/contracts, and creates an integration branch.
+2. **Execute**: dispatches unblocked frontier tickets via `worker-runner run` with start-ready prompts (respecting `max_concurrency` and narrow `--verify`), enforces mechanical micro-gates, merges via `worker-runner merge`, retries `timeout` with a fresh session, and falls back to the Orchestrator only after retries are exhausted.
 3. **Review**: reviews `git diff <base>...HEAD`, writes `.ai/REVIEW.md` (`[BLOCKER]`, `[IMPORTANT]`, `[NIT]`), and dispatches one `review-fixes` pass if any blockers or important issues exist.
 4. **Close**: runs `worker-runner cleanup`, updates tickets, and pushes / opens a PR according to your configured completion mode.
 
 **Option B — Starting from a raw prompt (`orchestrate-worker`):**
 Just describe what you want in natural language (e.g., `/orchestrate-worker Add dark mode toggle persisted in localStorage`):
 
-1. **Discover & clarify**: runs minimal discovery (or a `--readonly` Worker map on large repos) and asks at most one short round of questions only if critical ambiguities remain.
+1. **Discover & clarify**: runs shell-first deterministic discovery (skipping Worker `map-codebase` under `local-small`) and asks at most one short round of questions only if critical ambiguities remain.
 2. **Size & plan**: picks the smallest sensible ticket count (1 ticket for small tasks, 2–8 vertical slices for larger goals), writes `.ai/BRIEF.md`, `.ai/TASKS.md`, and `.ai/PLAN.md`, and asks for a quick go-ahead before dispatching Workers.
 3. **Execute, review & ship**: hands Phases 2–4 off to `implement-spec-worker` on the integration branch to run Workers, review the final diff, clean up, and open the PR.
 
@@ -187,7 +188,7 @@ All runtime artifacts stay untracked via `.git/info/exclude`:
 ├── REVIEW.md                   # Final [BLOCKER] / [IMPORTANT] / [NIT] review findings
 ├── scripts/
 │   └── worker-runner.<ext>     # Tailored runner (.sh, .ps1, .mjs, or .py) with run/merge/cleanup
-├── prompts/                    # Ephemeral ≤40-line pointer prompts (cleaned on completion)
+├── prompts/                    # Ephemeral ≤55-line start-ready prompts (cleaned on completion)
 ├── logs/                       # Full worker & verification logs (never loaded whole into context)
 └── worktrees/                  # Isolated per-ticket git worktrees (removed on merge/cleanup)
 ```
