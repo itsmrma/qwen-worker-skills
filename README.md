@@ -2,7 +2,7 @@
 
 A suite of **pure-Markdown** [Agent Skills](https://agentskills.io/) for an **Orchestrator + External Worker** coding workflow:
 
-- [`setup-spec-worker/SKILL.md`](setup-spec-worker/SKILL.md) — Guided one-time interview that detects your OS, project verification commands, and real CLI flags (`--help`), generates tailored `.ai/` configuration + runner script, and runs an end-to-end smoke test.
+- [`setup-spec-worker/SKILL.md`](setup-spec-worker/SKILL.md) — Guided one-time interview that detects your OS, project verification commands, real CLI flags (`--help`), and available models on the chosen Worker harness, generates tailored `.ai/` configuration + runner script, and runs an end-to-end smoke test.
 - [`implement-spec-worker/SKILL.md`](implement-spec-worker/SKILL.md) — Spec-to-PR workflow that keeps planning, frontier scheduling, and final code review in the **Orchestrator** while delegating implementation to your chosen external **Worker** CLI inside isolated git worktrees.
 - [`orchestrate-worker/SKILL.md`](orchestrate-worker/SKILL.md) — Prompt-to-PR workflow (no pre-written spec required): takes a natural-language goal, settles only critical ambiguities, sizes an appropriate ticket DAG into `.ai/BRIEF.md` + `.ai/TASKS.md` + `.ai/PLAN.md`, and hands execution, final review, and PR creation off to `implement-spec-worker`.
 
@@ -150,7 +150,7 @@ In your target repository, ask your Orchestrator to run `setup-spec-worker` (or 
 
 It will:
 1. Silently detect your OS, installed worker CLIs, project test/lint/build commands, git base branch, and any existing tracker/skills.
-2. Walk you through a round-by-round `grill-me`-style setup interview using the harness's built-in interactive question tool when available (supporting shorthand like *"use all defaults except worker=pi and concurrency=2"*).
+2. Walk you through a round-by-round `grill-me`-style setup interview using the harness's built-in interactive question tool when available (supporting shorthand like *"use all defaults except worker=pi and concurrency=2"*), polling the available/configured models on your chosen Worker harness between Round 1 and Round 2 so you can pick and pin a specific model (protecting your project if the harness's global default changes later).
 3. Inspect `<worker-cli> --help` live to capture the real flags supported by your installed CLI version and verify credentials without printing secrets.
 4. Generate `.ai/worker.config.json` and `.ai/scripts/worker-runner.<sh|ps1|mjs|py>`, exclude `.ai/` via `.git/info/exclude`, and run a live `--readonly` smoke test.
 

@@ -88,7 +88,7 @@ Present a compact summary table before dispatching any Worker:
 
 - Integration branch & `completion_mode` (default `push-pr`)
 - Ticket list (ID, summary, `depends_on`, exact target files) and `ticket_sizing` (default `balanced`, or `fine` under `local-small`)
-- Worker CLI, `worker.profile` (`standard` / `local-small`), `max_concurrency` (default `1`), `mandatory_code_review` (default `true`), `fix_findings_via_worker` (default `true`), `rate_limit.profile` / pacing, and verification command
+- Worker CLI, model (`worker.model_override` or harness default), `worker.profile` (`standard` / `local-small`), `max_concurrency` (default `1`), `mandatory_code_review` (default `true`), `fix_findings_via_worker` (default `true`), `rate_limit.profile` / pacing, and verification command
 
 Wait for a quick confirmation **before** running Workers, **unless**:
 - The user explicitly asked to proceed autonomously (e.g., *"go ahead"*, *"skip confirmation"*, *"vai diretto"*), **or**

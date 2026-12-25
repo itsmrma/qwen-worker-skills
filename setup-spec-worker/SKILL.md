@@ -1,6 +1,6 @@
 ---
 name: setup-spec-worker
-description: Guided one-time setup for the Orchestrator + External Worker architecture. Interviews the user, detects OS, project verification commands, and real flags of the chosen coding-agent CLI via --help, generates tailored .ai/worker.config.json and .ai/scripts/worker-runner.<ext>, excludes .ai/ in .git/info/exclude, and runs an end-to-end smoke test. Use before running implement-spec-worker or when switching worker CLI, model, or verification commands.
+description: Guided one-time setup for the Orchestrator + External Worker architecture. Interviews the user, detects OS, project verification commands, real CLI flags via --help, and available models on the chosen Worker harness, generates tailored .ai/worker.config.json and .ai/scripts/worker-runner.<ext>, excludes .ai/ in .git/info/exclude, and runs an end-to-end smoke test. Use before running implement-spec-worker or when switching worker CLI, model, or verification commands.
 ---
 
 # Setup Spec Worker
@@ -96,14 +96,39 @@ Adjust branches dynamically if Step 1 already narrowed an option (or if re-runni
    - Cross-platform Node.js `.mjs` (zero-dependency)
    - Cross-platform Python `.py` (zero-dependency)
 
-#### Round 2 — Worker & Delivery Details *(depends on Round 1; skip items already accepted via the default workflow unless customizing)*
+#### Between Round 1 and Round 2 — Silent Model Discovery on the Chosen Harness
 
-4. **Worker model & provider** *(for the chosen CLI)*:
-   - Use the CLI's existing saved default configuration *(Recommended)*
-   - Override provider / model / base URL / API key env var name *(free-text)*
-5. **Worker capability profile (`worker.profile`)** *(tunes discovery, prompt density, ticket size, and timeout retries)*:
+As soon as Round 1 settles the **Worker coding-agent CLI**, silently poll the models available/configured on that harness **before** asking Round 2 so Question 4 presents real selectable models instead of a blank prompt.
+
+Inspect in order (never print API keys, tokens, auth headers, or secret values):
+
+1. **CLI model-listing command** *(verify via `<cli> --help` first)*:
+   - `opencode`: `opencode models`
+   - `pi`: `pi --list-models`
+   - `aider`: `aider --list-models ""`
+   - Other/custom CLIs: run any `models` / `--list-models` subcommand or flag confirmed by `<cli> --help`.
+2. **Harness config files (extract model IDs, provider labels, and current default only — strip all credentials)**:
+   - `qwen`: `~/.qwen/settings.json` and project `.qwen/settings.json` (`modelProviders`, active `model.name`, provider/auth label only).
+   - `opencode`: `~/.config/opencode/opencode.json` and project `opencode.json` (configured providers/models and default `model`).
+   - `pi`: `~/.pi/agent/settings.json` and `~/.pi/agent/models.json` (`defaultProvider`, `defaultModel`, configured models).
+   - `codex`: `~/.codex/config.toml` (`model`, `model_provider`, `[profiles.*]`).
+   - `claude`: `~/.claude/settings.json` (configured `model` plus standard aliases if no list is exposed).
+   - `aider`: `~/.aider.conf.yml` and `.aider.conf.yml` (`model`).
+3. **Local server supplement (optional)**: if the harness config references a local Ollama endpoint (or `ollama` is installed locally alongside a local provider), also check `ollama list` to surface locally pulled model tags.
+
+Normalize the discovered entries into a clean list (marking the harness's current default model when detected). If more than ~8 models are returned, prioritize the active default, explicitly configured/custom models, and local models first, and summarize or group the rest.
+
+#### Round 2 — Worker & Delivery Details *(depends on Round 1 + harness model discovery; skip workflow items already accepted via the default workflow unless customizing)*
+
+4. **Worker model & provider** *(populated from the models discovered on the chosen CLI)*:
+   - Pin detected harness default explicitly: `<detected-default-model>` *(Recommended when a default is detected — passes the model flag explicitly so later changes to the harness's global default never silently swap this project's Worker)*
+   - `<discovered-model-1>` *(each discovered/configured model on the harness listed as a concrete choice, annotated with provider/local tag when known)*
+   - `<discovered-model-2>` *(…up to the top relevant models; if many exist, show configured/local ones and allow free-text)*
+   - Follow the CLI's global default dynamically *(do not pin a model flag — `model_override: null`)*
+   - Custom provider / model / base URL / API key env var name *(free-text)*
+5. **Worker capability profile (`worker.profile`)** *(tunes discovery, prompt density, ticket size, and timeout retries; default recommendation adapts to the selected model)*:
    - `standard` — Cloud or large coding models (`ticket_sizing: "balanced"`, shell-first recon with optional `--readonly` Worker mapping on huge repos, start-ready prompts) *(Recommended for large/cloud models)*
-   - `local-small` — Small or local models such as Mistral Nano, Qwen 7B–32B, or Ollama/LM Studio/vLLM endpoints (`ticket_sizing: "fine"` targeting 1–3 files per ticket, strictly shell-first recon with Worker `map-codebase` disabled, self-contained start-ready prompts with direct-edit guardrails, narrow per-ticket `--verify`, fresh session on `timeout`; pairs with `max_concurrency: 1`) *(Recommended for small/local models)*
+   - `local-small` — Small or local models such as Mistral Nano, Qwen 7B–32B, or Ollama/LM Studio/vLLM endpoints (`ticket_sizing: "fine"` targeting 1–3 files per ticket, strictly shell-first recon with Worker `map-codebase` disabled, self-contained start-ready prompts with direct-edit guardrails, narrow per-ticket `--verify`, fresh session on `timeout`; pairs with `max_concurrency: 1`) *(Recommended when the selected model is small/local, e.g., `nano`/`mini`/`small`/≤32B/Ollama/LM Studio/localhost)*
 6. **Worker concurrency (`max_concurrency`)** *(default `1` from the default workflow)*:
    - `1` — Sequential *(Recommended for local GPUs, `local-small` models, token-saving orchestration, or strict/free-tier APIs such as NVIDIA NIM, Groq, or OpenRouter free)*
    - `2` — Parallel across independent frontier tickets
@@ -260,6 +285,8 @@ Write a clean JSON configuration capturing all choices and dynamically verified 
 }
 ```
 
+When a concrete model was selected in Round 2 (including pinning the harness's detected default), store it in `worker.model_override` (and `worker.provider_override` when required by the CLI) and populate `worker.flags.model` with the verified CLI model flag(s) so `worker-runner` always passes it explicitly and stays unaffected if the harness's global default changes later. Leave `worker.model_override: null` and `worker.flags.model: []` only when the user explicitly chose to follow the harness's global default dynamically.
+
 When re-running setup and changing `worker.cli`, `model_override`, or `provider_override`, remove `.ai/rate-limit.json` before the smoke test so the new endpoint starts with a clean cooldown state.
 
 ### 4.2 Generate `.ai/scripts/worker-runner.<sh|ps1|mjs|py>`
@@ -373,7 +400,7 @@ End with a concise status table and configuration summary:
 
 | Check | Status | Details |
 | --- | --- | --- |
-| Worker CLI & flags | OK / WARN / FAIL | `<cli> <version>`, profile: `<standard|local-small>`, resume supported: yes/no |
+| Worker CLI & flags | OK / WARN / FAIL | `<cli> <version>`, model: `<pinned-model or dynamic-default>`, profile: `<standard|local-small>`, resume supported: yes/no |
 | Credentials / Auth | OK / WARN / FAIL | Verified without printing secrets |
 | Default workflow | OK / WARN / FAIL | sizing `<ticket_sizing>`, `max_concurrency: <N>`, mandatory `Standards`+`Spec` review: `<true/false>`, Worker-owned fixes: `<true/false>`, cleanup + `<completion_mode>` |
 | Rate-limit config | OK / WARN / FAIL | `<profile>`, interval `<N>`s, max retries `<M>`, max wait `<W>`s |
