@@ -29,6 +29,7 @@ Inspect:
 5. **Git & repo conventions**:
    - Default branch (`git symbolic-ref refs/remotes/origin/HEAD` or local `main`/`master`).
    - Git remotes (`git remote -v`).
+   - Recent `Co-authored-by:` trailers (`git log -n 30 --format="%(trailers:key=Co-authored-by)"`) to detect any existing repo convention for Worker commit attribution.
    - Existing `.ai/worker.config.json` (if re-running, load current values as defaults).
 6. **Compatible local skills & trackers**:
    - Check for `docs/agents/issue-tracker.md` (and `AGENTS.md` / `CLAUDE.md` `## Agent skills` section), `.scratch/`, `TASKS.md`, `GLOSSARY.md`, `docs/adr/`.
@@ -141,6 +142,10 @@ Normalize the discovered entries into a clean list (marking the harness's curren
    - `push-pr` — Push integration branch + open PR with `gh` *(Recommended when `gh` and GitHub remote are available)*
    - `push-only` — Push integration branch only
    - `local-only` — Keep work locally on the integration branch
+8b. **Worker commit co-author trailer (`worker.co_author`)** *(default from detected repo history, else matched to CLI if desired)*:
+   - Use detected trailer from git history (e.g., `Qwen-Coder <qwen-coder@alibabacloud.com>`) *(Recommended when present in repo history)*
+   - Custom `Name <email>` *(free-text)*
+   - None (`null`)
 
 #### Round 3 — Verification & Quality Gates *(depends on project stack & Worker)*
 
@@ -243,6 +248,7 @@ Write a clean JSON configuration capturing all choices and dynamically verified 
     },
     "model_override": "<model id or null>",
     "provider_override": "<provider or null>",
+    "co_author": "<Name <email> or null>",
     "env_vars_required": [],
     "supports_resume": true
   },
@@ -359,7 +365,7 @@ Behavior:
 Arguments: `--ticket <id>`, `--base <branch>`.
 
 Behavior:
-1. Inside `.ai/worktrees/<id>`, if there are uncommitted changes left by the Worker, stage and commit them on `worker/<id>` with message `feat(<id>): implement ticket <id>` (or skip if already committed).
+1. Inside `.ai/worktrees/<id>`, if there are uncommitted changes left by the Worker, stage and commit them on `worker/<id>` with message `feat(<id>): implement ticket <id>` (or skip if already committed). If `worker.co_author` is non-null in `.ai/worker.config.json`, include the trailer as a second `-m` argument: `-m "Co-authored-by: <worker.co_author>"`.
 2. Rebase `worker/<id>` onto `<base>` (or fast-forward / clean merge into `<base>`).
 3. If rebase/merge succeeds cleanly: advance `<base>` to the resulting commit, remove the worktree `.ai/worktrees/<id>`, delete the temporary branch `worker/<id>`, and print compact JSON:
    `{"ticket":"<id>","status":"ok","base":"<branch>","commit":"<sha>","conflicts":[]}`
