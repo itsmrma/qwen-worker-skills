@@ -21,7 +21,7 @@ Follow every rule below without exception:
 
 ## Phase 1: Preflight & Planning (Orchestrator)
 
-1. **Load configuration**: read `.ai/worker.config.json` to get `runner.invoke`, `base_branch`, `ticket_source`, `verification`, `worker` (`profile`, `supports_resume`), `workflow` (`ticket_sizing`, `max_concurrency`, `tdd_mode`, `review_strategy`, `mandatory_code_review`, `fix_findings_via_worker`, `max_retries`, `completion_mode`), and `rate_limit` (`profile`, `min_dispatch_interval_sec`, `base_backoff_sec`, `max_backoff_sec`, `max_cooldown_wait_sec`, `max_retries`, `jitter_ratio`, `state_file`). For older configs missing newer keys, assume `worker.profile: "standard"`, `ticket_sizing: "balanced"`, `max_concurrency: 1`, `mandatory_code_review: true`, `fix_findings_via_worker: true`, and `standard` rate-limit defaults (`min_dispatch_interval_sec: 0`, `base_backoff_sec: 30`, `max_backoff_sec: 120`, `max_cooldown_wait_sec: 180`, `max_retries: 2`).
+1. **Load configuration**: read `.ai/worker.config.json` to get `runner.invoke`, `base_branch`, `ticket_source`, `verification`, `worker` (`profile`, `supports_resume`, `reasoning_effort`), `workflow` (`ticket_sizing`, `max_concurrency`, `tdd_mode`, `review_strategy`, `mandatory_code_review`, `fix_findings_via_worker`, `max_retries`, `completion_mode`), and `rate_limit` (`profile`, `min_dispatch_interval_sec`, `base_backoff_sec`, `max_backoff_sec`, `max_cooldown_wait_sec`, `max_retries`, `jitter_ratio`, `state_file`). For older configs missing newer keys, assume `worker.profile: "standard"`, `worker.reasoning_effort: { supported: false, default: null, available_levels: [] }`, `ticket_sizing: "balanced"`, `max_concurrency: 1`, `mandatory_code_review: true`, `fix_findings_via_worker: true`, and `standard` rate-limit defaults (`min_dispatch_interval_sec: 0`, `base_backoff_sec: 30`, `max_backoff_sec: 120`, `max_cooldown_wait_sec: 180`, `max_retries: 2`).
 2. **Load spec & tickets**: resolve the spec and its ticket graph according to `ticket_source` (**strictly targeting the specific spec/issue explicitly chosen by the user** — never auto-scan arbitrary open issues):
    - `tracker-doc`: read the tracker doc (e.g., `docs/agents/issue-tracker.md`) and follow its exact commands/conventions for the user-selected spec (GitHub Issues, GitLab Issues, `.scratch/<feature>/issues/`, or custom).
    - `github-issues`: fetch only the user-specified parent spec issue and its linked sub-issues / blocking edges via `gh`.
@@ -43,7 +43,7 @@ Follow every rule below without exception:
    - Ticket dependency graph (IDs, blocking edges, and initial unblocked frontier). Under `worker.profile == "local-small"`, keep each ticket focused on **1–3 coupled files**.
    - Key shared contracts, function/type signatures, seams, and invariants across tickets.
    - Per-ticket exact target files and symbols (edit/create/test paths, no vague globs when files are known), optional single exemplar file, and explicit non-goals.
-   - Narrow per-ticket `--verify` command pattern (e.g., targeted test file + typecheck) alongside the full `verification.default_command` for final verification, plus domain doc pointers (`GLOSSARY.md`, `docs/adr/`, coding standards).
+   - Narrow per-ticket `--verify` command pattern (e.g., targeted test file + typecheck) alongside the full `verification.default_command` for final verification, optional planned `--effort` per ticket when `worker.reasoning_effort.supported` is `true` (defaulting to `worker.reasoning_effort.default`), plus domain doc pointers (`GLOSSARY.md`, `docs/adr/`, coding standards).
 5. **Create the integration branch**: branch cleanly from `base_branch` (e.g., `git checkout -b feat/<spec-slug> <base_branch>`). Confirm clean working tree before dispatching tickets.
 
 ---
@@ -96,10 +96,16 @@ Resolve TDD enablement from `workflow.tdd_mode`:
 Invoke the runner once per ticket (it isolates the worktree, runs the Worker headlessly, and runs verification):
 
 ```text
-<runner.invoke> run --ticket <id> --base <integration-branch> --prompt .ai/prompts/<id>.md [--verify "<narrow-cmd>"]
+<runner.invoke> run --ticket <id> --base <integration-branch> --prompt .ai/prompts/<id>.md [--verify "<narrow-cmd>"] [--effort <level>]
 ```
 
 Prefer a **narrow `--verify`** command for intermediate tickets when the full test suite is slow or when `worker.profile == "local-small"` (e.g., targeted test file + typecheck/lint), reserving the full `verification.default_command` for Phase 3 final review / closure.
+
+**Adaptive reasoning effort (`--effort`)**:
+- When `worker.reasoning_effort.supported` is `false` (or absent), omit `--effort`.
+- When supported, default to `worker.reasoning_effort.default` (typically `low` — especially for local models — to keep latency and token use down) for routine, well-scoped, or mechanical tickets.
+- Escalate only for tickets the Orchestrator judges genuinely complex (e.g., tricky concurrency/state invariants, non-obvious algorithms, subtle cross-module refactors, or complex merge conflicts), choosing `high` or `xhigh` / the highest tier **present in `worker.reasoning_effort.available_levels`** (adapt to the selected model's actual supported levels).
+- Keep `--readonly` passes at the default `low` (or omit `--effort`).
 
 ### 2.3 Per-ticket micro-gate
 
@@ -158,9 +164,9 @@ Classify strictly by `failure_kind` (with the legacy 40-line log check when `fai
 3. **Write `.ai/prompts/<id>-retry.md`** (≤ 35 lines) for non-timeout failures: state only the exact failure output or scope violation and the concrete fix required.
 4. **Re-run Worker** up to `workflow.max_retries` times:
    ```text
-   <runner.invoke> run --ticket <id> --base <integration-branch> --prompt .ai/prompts/<id>-retry.md [--session <session_id>]
+   <runner.invoke> run --ticket <id> --base <integration-branch> --prompt .ai/prompts/<id>-retry.md [--session <session_id>] [--effort <level>]
    ```
-   Include `--session <session_id>` only when `failure_kind != "timeout"`, `worker.supports_resume` is `true`, and the previous JSON returned a non-null `session_id`.
+   Include `--session <session_id>` only when `failure_kind != "timeout"`, `worker.supports_resume` is `true`, and the previous JSON returned a non-null `session_id`. When `worker.reasoning_effort.supported` is `true` and the failure was a logic/correctness bug (`verify_error` or `worker_error`, not `timeout` or `rate_limit`), you may step `--effort` up within `available_levels` (e.g., `low` → `high`).
 5. **Orchestrator fallback (after `workflow.max_retries` exhausted)**:
    - If the failure reveals a **spec ambiguity** or conflicting requirements: pause and ask the user for clarification before guessing.
    - Otherwise: intervene directly as Orchestrator inside `.ai/worktrees/<id>` on the minimal diff needed to pass verification, then run `merge`. Record the ticket ID and reason in your fallback list for the final report/PR body.
@@ -189,8 +195,9 @@ Once every ticket in the graph is merged onto `<integration-branch>`:
    - With `workflow.fix_findings_via_worker: true` (the default), the Orchestrator does **not** edit application code directly. Write `.ai/prompts/review-fixes.md` (≤ 35 lines) pointing to `.ai/REVIEW.md`, instructing the Worker to fix **only `[BLOCKER]`, `[IMPORTANT]`, and listed real-risk** items, explicitly **ignore all `[NIT]` items**, and run the full verification suite.
    - Run:
      ```text
-     <runner.invoke> run --ticket review-fixes --base <integration-branch> --prompt .ai/prompts/review-fixes.md
+     <runner.invoke> run --ticket review-fixes --base <integration-branch> --prompt .ai/prompts/review-fixes.md [--effort <level>]
      ```
+     Use the default `low` for straightforward fixes; escalate `--effort` within `available_levels` only when fixing a complex logic or contract `[BLOCKER]`.
    - Inspect **only** the fix diff (`git diff <integration-branch>...worker/review-fixes`) and the JSON verification result.
    - Apply the same Phase 2.5 rules (including `rate_limit` circuit breaker, `quota_exhausted`/`auth` fail-fast, `workflow.max_retries`, and explicit Orchestrator fallback only after retries are exhausted) if needed.
    - Merge via `<runner.invoke> merge --ticket review-fixes --base <integration-branch>`.

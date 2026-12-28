@@ -179,7 +179,7 @@ Confirm the chosen `<worker-cli>`, `git`, the chosen script runtime (`node` for 
 
 ### 3.2 Inspect real CLI flags dynamically
 
-Run `<worker-cli> --help` (and its headless subcommand `--help` when applicable, such as `opencode run --help` or `codex exec --help`). Extract the **actual flags supported by the installed version** for these eight capabilities:
+Run `<worker-cli> --help` (and its headless subcommand `--help` when applicable, such as `opencode run --help` or `codex exec --help`). Extract the **actual flags supported by the installed version** for these nine capabilities:
 
 1. **Headless / non-interactive prompt delivery**: positional argument, `-p`/`--prompt`/`--print`, subcommand (`run`/`exec`), stdin, or message file flag.
 2. **Non-interactive permissions / auto-approve**: e.g., `--approval-mode yolo`, `--auto`, `--permission-mode bypassPermissions`, `--full-auto`, `--yes-always`.
@@ -189,6 +189,7 @@ Run `<worker-cli> --help` (and its headless subcommand `--help` when applicable,
 6. **Session resume**: resume/session ID flag (e.g., `-r`, `--resume`, `-s`, `--session`, `--session-id`) — or record `supported: false` if absent.
 7. **Retry / backoff control**: any flag (or documented env var) that caps or disables the CLI's internal HTTP retries so internal retries never multiply with runner/Orchestrator retries. Record in `worker.flags.extra` **only** when confirmed by live `--help` output.
 8. **Tool / subagent / turn scoping (especially for `local-small`)**: any real flag that limits tool sprawl, disables exploration subagents, or caps runaway turns while keeping file editing and shell verification enabled (e.g., `--tools read,edit,write,bash` on `pi`, or a turn-cap / direct-agent flag if exposed). Record in `worker.flags.extra` **only** when confirmed by live `--help` output.
+9. **Reasoning / thinking effort**: any real flag or config override that controls reasoning/thinking effort (e.g., `--effort`, `--thinking`, `--reasoning-effort`, `--variant`, or `-c model_reasoning_effort=<level>`), **and** the exact levels supported by the installed CLI and selected model (from `--help`, model-listing output, or harness config — e.g., `low`, `medium`, `high`, `xhigh`, `max`). If the CLI or selected model does not expose configurable effort levels, record `worker.flags.effort_flag: null` and `worker.reasoning_effort.supported: false`.
 
 Use the preset reference below **only as starting hints** — live `--help` output is always the source of truth:
 
@@ -200,6 +201,8 @@ Use the preset reference below **only as starting hints** — live `--help` outp
 | `claude` | `claude -p "<prompt>"` | `--permission-mode bypassPermissions` | `--permission-mode plan` | `--output-format json` | `--model <model>` | `--resume <id>` (`--no-session-persistence`) |
 | `codex` | `codex exec "<prompt>"` | `--full-auto` (verify via `--help`) | `--sandbox read-only` (verify via `--help`) | `--json` (verify via `--help`) | `-m <model>` | `codex exec resume` (verify via `--help`) |
 | `aider` | `aider --message-file <file>` | `--yes-always` | `--dry-run` / `--chat-mode ask` | plain text | `--model <model>` | N/A (`supported: false`) |
+
+*(Reasoning effort hints to verify via `--help`: `claude` `--effort`, `pi` `--thinking`, `opencode` `--variant`, `codex` `-c model_reasoning_effort=<level>`; `qwen` / `aider` / custom: check live `--help`.)*
 
 If the user chose a custom CLI or flags are ambiguous, show the proposed command template and confirm it with the user before writing files.
 
@@ -244,10 +247,16 @@ Write a clean JSON configuration capturing all choices and dynamically verified 
       "output_json": [],
       "model": [],
       "resume_flag": "<e.g. --resume or null>",
+      "effort_flag": "<e.g. --effort, --thinking, or null>",
       "extra": []
     },
     "model_override": "<model id or null>",
     "provider_override": "<provider or null>",
+    "reasoning_effort": {
+      "supported": false,
+      "default": "<low|lowest-supported|null>",
+      "available_levels": []
+    },
     "co_author": "<Name <email> or null>",
     "env_vars_required": [],
     "supports_resume": true
@@ -293,6 +302,8 @@ Write a clean JSON configuration capturing all choices and dynamically verified 
 
 When a concrete model was selected in Round 2 (including pinning the harness's detected default), store it in `worker.model_override` (and `worker.provider_override` when required by the CLI) and populate `worker.flags.model` with the verified CLI model flag(s) so `worker-runner` always passes it explicitly and stays unaffected if the harness's global default changes later. Leave `worker.model_override: null` and `worker.flags.model: []` only when the user explicitly chose to follow the harness's global default dynamically.
 
+For `worker.reasoning_effort`, set `supported: true` and populate `available_levels` only with levels actually confirmed for the installed CLI and selected model. Set `default` to `"low"` whenever `"low"` is in `available_levels` (especially for local models / `worker.profile: "local-small"`), or the lowest supported level otherwise, so routine tickets stay fast and economical while the Orchestrator can escalate per ticket.
+
 When re-running setup and changing `worker.cli`, `model_override`, or `provider_override`, remove `.ai/rate-limit.json` before the smoke test so the new endpoint starts with a clean cooldown state.
 
 ### 4.2 Generate `.ai/scripts/worker-runner.<sh|ps1|mjs|py>`
@@ -309,6 +320,7 @@ Arguments:
 - `--prompt <file>` *(required)* — path to the prompt Markdown file.
 - `--verify "<cmd>"` *(optional)* — overrides `verification.default_command` from `.ai/worker.config.json`. Pass `""` or `"none"` to skip verification.
 - `--session <id>` *(optional)* — passes the Worker's verified resume flag when `supports_resume` is true.
+- `--effort <level>` *(optional)* — passes `worker.flags.effort_flag` with `<level>` when `worker.reasoning_effort.supported` is true and `<level>` is in `available_levels`; defaults to `worker.reasoning_effort.default` when omitted (ignored cleanly if unsupported).
 - `--timeout <sec>` *(optional)* — wall-clock timeout (defaults to `workflow.default_timeout_sec`).
 - `--readonly` *(optional flag)* — runs directly in the repository root without creating a worktree or branch, uses `worker.flags.readonly` (instead of `auto_approve`), and skips verification.
 
@@ -346,6 +358,7 @@ Behavior:
   "consecutive_429s": 0,
   "cooldown_until": null,
   "skipped_during_cooldown": false,
+  "effort": "<level-or-null>",
   "session_id": "<id-or-null>",
   "worktree": ".ai/worktrees/<id>",
   "branch": "worker/<id>",
@@ -406,7 +419,7 @@ End with a concise status table and configuration summary:
 
 | Check | Status | Details |
 | --- | --- | --- |
-| Worker CLI & flags | OK / WARN / FAIL | `<cli> <version>`, model: `<pinned-model or dynamic-default>`, profile: `<standard|local-small>`, resume supported: yes/no |
+| Worker CLI & flags | OK / WARN / FAIL | `<cli> <version>`, model: `<pinned-model or dynamic-default>`, profile: `<standard|local-small>`, effort: `<default> (<levels> \| unsupported)`, resume supported: yes/no |
 | Credentials / Auth | OK / WARN / FAIL | Verified without printing secrets |
 | Default workflow | OK / WARN / FAIL | sizing `<ticket_sizing>`, `max_concurrency: <N>`, mandatory `Standards`+`Spec` review: `<true/false>`, Worker-owned fixes: `<true/false>`, cleanup + `<completion_mode>` |
 | Rate-limit config | OK / WARN / FAIL | `<profile>`, interval `<N>`s, max retries `<M>`, max wait `<W>`s |
