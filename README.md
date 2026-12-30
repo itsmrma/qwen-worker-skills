@@ -19,14 +19,15 @@ Splitting responsibilities cuts Orchestrator token consumption dramatically with
 ```mermaid
 flowchart LR
     U[Spec + Tickets] --> O[Orchestrator Agent<br/>Shell Recon · Plan · Review]
-    O -->|≤55-line start-ready prompt<br/>Map & contracts, not code| R[Local Runner Script<br/>.ai/scripts/worker-runner]
-    R -->|Isolated git worktree<br/>Headless CLI| W[External Worker CLI<br/>Code · Tests · Fixes]
+    O -->|≤55-line prompts + .ai/queue.json<br/>Map & contracts, not code| R[Local Runner Script<br/>.ai/scripts/worker-runner queue]
+    R -->|Isolated git worktrees<br/>Auto-verify & merge DAG| W[External Worker CLI<br/>Code · Tests · Fixes]
     W -->|All stdout/stderr -> .ai/logs/| R
-    R -->|Compact JSON ≤20 lines| O
-    O -->|Final diff-only review| PR[Integration Branch / PR]
+    R -->|Single compact JSON summary| O
+    O -->|Thorough code & UI review| PR[Integration Branch / PR]
 ```
 
-- **Orchestrator stays lean ("Map & contracts, not code")**: runs 1–2 cheap shell-first discovery commands once (`git ls-files` / `rg -n`), writes `.ai/PLAN.md` and ≤ 55–60 line **start-ready** prompts (exact target files/symbols, inline acceptance criteria, ≤ 1 exemplar file, short signatures — never implementation code), checks a ≤ 20-line JSON status report per ticket, and runs a mandatory two-axis diff review (`Standards` + `Spec`) on `git diff <base>...HEAD` at the end.
+- **Orchestrator stays lean ("Map & contracts, not code")**: runs 1–2 cheap shell-first discovery commands once (`git ls-files` / `rg -n`), writes `.ai/PLAN.md`, all ≤ 55–60 line **start-ready** prompts, and `.ai/queue.json`, launches the entire DAG in a single `worker-runner queue` call, stays completely silent until completion or blocking error (`notify_policy: "final-or-error"`), and performs a thorough final review (`Standards` + `Spec` + deep behavioral/test audit, plus UI/layout & live visual overflow/responsiveness verification whenever UI files change).
+- **Autonomous unattended queue (`worker-runner queue`)**: drains the dependency-ordered ticket DAG inside the local runner script (zero Orchestrator turns between passing tickets), automatically handling verification, `allowed_paths` scope checks, transient `rate_limit` cooldown retries, and merges — waking the Orchestrator only once at queue completion or on the first real failure/blocker (with `--resume` support via `.ai/queue-state.json`).
 - **Worker does the heavy lifting without wandering**: skips broad repo exploration/subagents, runs sequentially by default (`max_concurrency: 1`) in an isolated `.ai/worktrees/<id>` worktree, edits code, runs targeted per-ticket verification (`--verify`), fixes review findings, and absorbs noisy build/test loops in `.ai/logs/`.
 - **Small/local model profile (`worker.profile: "local-small"`)**: tunes the workflow for fast local models (e.g., Mistral Nano, Qwen 7B–32B, Ollama/LM Studio/vLLM) — disables Worker `map-codebase`, sizes focused 1–3 file tickets, uses narrow per-ticket `--verify`, checks CLI `--help` for tool/turn scoping flags, and starts fresh sessions (never resuming bloated loops) on `timeout` retries.
 - **Adaptive reasoning effort (`--effort`)**: `setup-spec-worker` detects via `--help` and model metadata whether the chosen CLI/model exposes configurable reasoning/thinking levels and records them in `worker.reasoning_effort`. The Orchestrator keeps the default at `low` (especially for local models) for routine tickets and escalates to `high` or `xhigh` / highest supported level only for genuinely complex tickets or logic-bug retries.
@@ -39,9 +40,9 @@ During `setup-spec-worker`, you are asked to confirm or customize this 6-step de
 
 1. **Entry point**: `orchestrate-worker` (no spec) or `implement-spec-worker` (with spec/tickets).
 2. **Balanced ticket sizing**: focused, balanced slices — avoid micro-ticket sprawl and oversized tickets that overwhelm a local Worker (`workflow.ticket_sizing: "balanced"`).
-3. **Sequential, lean execution**: `max_concurrency: 1` with minimal Orchestrator intervention to save tokens.
-4. **Mandatory two-axis code review**: after all tickets merge, always run `code-review` (`Standards` + `Spec`) on `git diff <base_branch>...HEAD`.
-5. **Worker-owned finding fixes**: delegate `[BLOCKER]`, `[IMPORTANT]`, and real-risk findings to the local Worker; Orchestrator edits code only as an explicit fallback after retries are exhausted.
+3. **Autonomous silent queue**: queue all tickets automatically (`worker-runner queue`, `max_concurrency: 1`, `auto_start_queue: true`, `notify_policy: "final-or-error"`) — notifies you only at completion or on a blocking error (zero per-ticket status messages or "still running" check-ins) to minimize Orchestrator token usage.
+4. **Thorough mandatory code & UI review**: after all tickets merge, run a deep review (`Standards` + `Spec` + behavioral/edge-case/test audit, plus UI/layout & live rendered overflow/responsiveness verification whenever UI files change) on `git diff <base_branch>...HEAD`.
+5. **Worker-owned finding fixes**: delegate `[BLOCKER]`, `[IMPORTANT]`, and real-risk findings to the local Worker and re-verify the fixes (including visual re-check for UI findings); Orchestrator edits code only as an explicit fallback after retries are exhausted.
 6. **Closure**: worktree cleanup + `push-pr` (respecting `workflow.completion_mode`).
 
 ---
@@ -161,16 +162,16 @@ It will:
 Provide a spec (Markdown file, issue number, or tracker link) and ask your Orchestrator to run `implement-spec-worker` (or invoke `/implement-spec-worker`):
 
 1. **Plan**: reads the spec + ticket graph, runs 1–2 cheap shell-first discovery commands once (skipping Worker `map-codebase` under `local-small`), writes `.ai/PLAN.md` with exact target files/contracts, and creates an integration branch.
-2. **Execute**: dispatches unblocked frontier tickets via `worker-runner run` with start-ready prompts (respecting `max_concurrency` and narrow `--verify`), enforces mechanical micro-gates, merges via `worker-runner merge`, retries `timeout` with a fresh session, and falls back to the Orchestrator only after retries are exhausted.
-3. **Review**: reviews `git diff <base>...HEAD`, writes `.ai/REVIEW.md` (`[BLOCKER]`, `[IMPORTANT]`, `[NIT]`), and dispatches one `review-fixes` pass if any blockers or important issues exist.
-4. **Close**: runs `worker-runner cleanup`, updates tickets, and pushes / opens a PR according to your configured completion mode.
+2. **Execute (unattended queue)**: writes all start-ready prompts + `.ai/queue.json` upfront and runs `worker-runner queue` in one call — automatically verifying, scope-checking, and merging each ticket in dependency order while staying silent until completion or blocking error (resuming with `--resume` after any targeted Phase 2.5 retry or fallback).
+3. **Thorough review**: runs a deep review (`Standards` + `Spec` + behavioral/test audit + UI/layout & live rendered overflow/responsiveness checks whenever UI files change) on `git diff <base>...HEAD`, writes `.ai/REVIEW.md` (`[BLOCKER]`, `[IMPORTANT]`, `[NIT]`), delegates `review-fixes` to the Worker if needed, and re-verifies the fixes.
+4. **Close**: runs `worker-runner cleanup`, updates tickets, pushes / opens a PR according to your configured completion mode, and sends one final summary.
 
 **Option B — Starting from a raw prompt (`orchestrate-worker`):**
 Just describe what you want in natural language (e.g., `/orchestrate-worker Add dark mode toggle persisted in localStorage`):
 
 1. **Discover & clarify**: runs shell-first deterministic discovery (skipping Worker `map-codebase` under `local-small`) and asks at most one short round of questions only if critical ambiguities remain.
-2. **Size & plan**: picks the smallest sensible ticket count (1 ticket for small tasks, 2–8 vertical slices for larger goals), writes `.ai/BRIEF.md`, `.ai/TASKS.md`, and `.ai/PLAN.md`, and asks for a quick go-ahead before dispatching Workers.
-3. **Execute, review & ship**: hands Phases 2–4 off to `implement-spec-worker` on the integration branch to run Workers, review the final diff, clean up, and open the PR.
+2. **Size, plan & auto-start**: picks the smallest sensible ticket count (1 ticket for small tasks, 2–8 vertical slices for larger goals), writes `.ai/BRIEF.md`, `.ai/TASKS.md`, and `.ai/PLAN.md`, and automatically starts the queue on the integration branch (pausing only if `auto_start_queue: false` or the task exceeds safe sizing).
+3. **Execute, review & ship**: hands Phases 2–4 off to `implement-spec-worker` to drain the queue silently, run the thorough code & UI review, clean up, and report once at the end (or on error).
 
 ---
 
@@ -185,10 +186,12 @@ All runtime artifacts stay untracked via `.git/info/exclude`:
 ├── BRIEF.md                    # Goal, acceptance criteria & non-goals (from orchestrate-worker)
 ├── TASKS.md                    # Generated ticket DAG (from orchestrate-worker or standalone spec)
 ├── PLAN.md                     # Orchestrator's ticket DAG, contracts, and file scopes
+├── queue.json                  # Dependency-ordered ticket queue manifest for worker-runner queue
+├── queue-state.json            # Per-ticket queue progress for --resume (cleaned on completion)
 ├── MAP.md                      # Optional read-only codebase map for large repos
 ├── REVIEW.md                   # Final [BLOCKER] / [IMPORTANT] / [NIT] review findings
 ├── scripts/
-│   └── worker-runner.<ext>     # Tailored runner (.sh, .ps1, .mjs, or .py) with run/merge/cleanup
+│   └── worker-runner.<ext>     # Tailored runner (.sh, .ps1, .mjs, or .py) with run/queue/merge/cleanup
 ├── prompts/                    # Ephemeral ≤55-line start-ready prompts (cleaned on completion)
 ├── logs/                       # Full worker & verification logs (never loaded whole into context)
 └── worktrees/                  # Isolated per-ticket git worktrees (removed on merge/cleanup)

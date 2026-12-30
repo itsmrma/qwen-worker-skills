@@ -68,9 +68,9 @@ First, present the **Default Workflow** that the skills use out of the box:
 
 1. **Entry point**: use `orchestrate-worker` (no spec) or `implement-spec-worker` (with spec/tickets).
 2. **Balanced ticket sizing**: split work into focused, balanced slices — avoid micro-ticket sprawl and avoid oversized tickets that overwhelm the local Worker (`workflow.ticket_sizing: "balanced"`).
-3. **Sequential, lean Orchestrator execution**: `workflow.max_concurrency: 1` with minimal Orchestrator intervention to save tokens.
-4. **Mandatory two-axis code review**: after all tickets merge, always run `code-review` (`Standards` + `Spec`) on `git diff <base_branch>...HEAD` (`workflow.mandatory_code_review: true`).
-5. **Worker-owned finding fixes**: delegate `[BLOCKER]`, `[IMPORTANT]`, and real-risk findings to the local Worker; the Orchestrator edits code only as an explicit fallback after retries are exhausted (`workflow.fix_findings_via_worker: true`).
+3. **Autonomous silent queue**: queue all tickets automatically (`worker-runner queue`, `workflow.max_concurrency: 1`, `workflow.auto_start_queue: true`, `workflow.notify_policy: "final-or-error"`) — the Orchestrator launches the queue in one command and notifies you only at final completion or on a blocking error (zero per-ticket status updates or "still running" check-ins) to minimize Orchestrator token usage.
+4. **Thorough mandatory code review**: after all tickets merge, run a deep review (`Standards` + `Spec` + behavioral/edge-case scrutiny, plus UI/layout and live rendered overflow/responsiveness checks whenever UI files change) on `git diff <base_branch>...HEAD` (`workflow.mandatory_code_review: true`).
+5. **Worker-owned finding fixes**: delegate `[BLOCKER]`, `[IMPORTANT]`, and real-risk findings to the local Worker and re-verify the fixes (including visual re-check for UI findings); the Orchestrator edits code only as an explicit fallback after retries are exhausted (`workflow.fix_findings_via_worker: true`).
 6. **Closure**: worktree cleanup + `push-pr` (respecting `workflow.completion_mode`).
 
 Adjust branches dynamically if Step 1 already narrowed an option (or if re-running setup with an existing `.ai/worker.config.json`).
@@ -78,8 +78,8 @@ Adjust branches dynamically if Step 1 already narrowed an option (or if re-runni
 #### Round 1 — Core Choices & Default Workflow (independent roots)
 
 0. **Default workflow** *(the 6-step summary above)*:
-   - Keep this default workflow as-is *(Recommended — balanced sizing, `max_concurrency: 1`, mandatory `Standards`+`Spec` review, Worker-owned fixes, cleanup + `push-pr`)*
-   - Customize workflow defaults *(specify which items to change — e.g., concurrency, ticket sizing, review mode, fix ownership, or completion mode — and confirm in Rounds 2–3)*
+   - Keep this default workflow as-is *(Recommended — balanced sizing, autonomous silent queue with `max_concurrency: 1` and `final-or-error` notifications, thorough `Standards`+`Spec`+UI review, Worker-owned fixes, cleanup + `push-pr`)*
+   - Customize workflow defaults *(specify which items to change — e.g., concurrency, ticket sizing, auto-start/notifications, review mode, fix ownership, or completion mode — and confirm in Rounds 2–3)*
 1. **Worker coding-agent CLI** *(annotate each with `[installed]` or `[not found]`)*:
    - `qwen` — Qwen Code
    - `opencode` — OpenCode
@@ -154,9 +154,9 @@ Normalize the discovered entries into a clean list (marking the harness's curren
     - Only if the `tdd` skill is present *(Recommended)*
     - Always enforce red → green vertical slices
     - Never
-11. **Review strategy** *(mandatory two-axis `Standards` + `Spec` `code-review` on `git diff <base_branch>...HEAD` and Worker-owned fixes are enabled by default)*:
-    - Mechanical micro-gate per ticket + mandatory full final two-axis code review (`final-only`) *(Recommended — lowest Orchestrator token usage)*
-    - Light diff review after each ticket + mandatory full final two-axis code review (`per-ticket-light`)
+11. **Review strategy** *(mandatory thorough final review — `Standards` + `Spec` + deep behavioral/test audit + UI/layout & rendered visual checks whenever UI files change — and Worker-owned fixes are enabled by default)*:
+    - Mechanical micro-gate per ticket (automatic inside `worker-runner queue`) + mandatory thorough final code review (`final-only`) *(Recommended — lowest Orchestrator token usage)*
+    - Light diff review after each ticket + mandatory thorough final code review (`per-ticket-light`)
 12. **Max Worker retries before Orchestrator fallback**:
     - `2` *(Recommended)*
     - `1`
@@ -279,6 +279,8 @@ Write a clean JSON configuration capturing all choices and dynamically verified 
   "workflow": {
     "ticket_sizing": "<balanced|fine|coarse>",
     "max_concurrency": 1,
+    "auto_start_queue": true,
+    "notify_policy": "<final-or-error|verbose>",
     "tdd_mode": "<if-skill-present|always|never>",
     "review_strategy": "<final-only|per-ticket-light>",
     "mandatory_code_review": true,
@@ -310,7 +312,7 @@ When re-running setup and changing `worker.cli`, `model_override`, or `provider_
 
 Generate a self-contained, zero-dependency runner script tailored to the chosen format and verified Worker CLI flags (`chmod +x` on Unix). Pass prompt content safely from the `--prompt <file>` path (prefer stdin or direct file reading over raw shell string interpolation so multi-line prompts, quotes, and Windows command-line length limits never break).
 
-The runner **must** implement exactly three standard subcommands with a uniform JSON stdout contract:
+The runner **must** implement exactly four standard subcommands with a uniform JSON stdout contract:
 
 #### 1. `run`
 
@@ -373,19 +375,74 @@ Behavior:
 - When `--readonly` is set, set `verify_exit_code` to `0`, `worktree` to `"."`, and `branch` to `""`.
 - Ensure the runner exits with `0` whenever it successfully emits the JSON report (so the Orchestrator parses `failure_kind`, `worker_exit_code`, and `verify_exit_code` cleanly), and exits non-zero only on runner invocation/argument/infrastructure errors (still emitting JSON with an `error` field if possible).
 
-#### 2. `merge`
+#### 2. `queue`
+
+Runs an entire dependency-ordered ticket DAG unattended in a single command (zero Orchestrator turns between tickets), automatically verifying, scope-checking, and merging each passing ticket before starting the next.
+
+Arguments:
+- `--manifest <file>` *(required)* — path to the queue manifest (e.g., `.ai/queue.json`):
+  ```json
+  {
+    "base": "<integration-branch>",
+    "max_concurrency": 1,
+    "tickets": [
+      {
+        "id": "<slug>",
+        "prompt": ".ai/prompts/<slug>.md",
+        "depends_on": [],
+        "verify": "<cmd or null for default>",
+        "effort": "<level or null for default>",
+        "timeout": 900,
+        "allowed_paths": ["src/example/", "tests/example.test.ts"]
+      }
+    ]
+  }
+  ```
+- `--base <branch>` *(optional)* — overrides `base` in the manifest.
+- `--max-concurrency <N>` *(optional)* — overrides `max_concurrency` in the manifest / `workflow.max_concurrency`.
+- `--resume` *(optional flag)* — loads `.ai/queue-state.json`, skips tickets already recorded as `merged`, and continues from the remaining unblocked tickets.
+
+Behavior:
+1. Validate the manifest upfront (every prompt file exists, every `depends_on` target exists, and the graph is acyclic). On validation error, emit compact JSON `{"status":"failed","error":"..."}` and exit non-zero before launching any Worker.
+2. Initialize (or load with `--resume`) `.ai/queue-state.json` tracking per-ticket status (`pending`, `running`, `merged`, `failed`), commit SHA, `failure_kind`, and `log_file`.
+3. Loop until no `pending` tickets remain:
+   - Select unblocked `pending` tickets (all `depends_on` are `merged`) up to effective concurrency (drop concurrency to `1` after any `rate_limit` until a clean call closes the circuit).
+   - Execute each ticket through the `run` pipeline (rate-limit/spacing gate, isolated worktree, Worker execution, failure classification, verification).
+   - **Transient `rate_limit`**: if `skipped_during_cooldown` is `false`, `consecutive_429s < rate_limit.max_retries`, and remaining cooldown ≤ `rate_limit.max_cooldown_wait_sec`, drop concurrency to `1`, increment `rate_limit_events`, and retry the same ticket automatically inside `queue` (sleeping out cooldown via the pre-launch gate). Otherwise stop the queue and report the failure.
+   - **Hard stops (`quota_exhausted`, `auth`)** or **code/verify/timeout failures (`verify_error`, `worker_error`, `timeout`)**: mark the ticket `failed`, keep its worktree intact for Orchestrator inspection/retry, stop dispatching new tickets, save `.ai/queue-state.json`, and emit the summary JSON.
+   - **Passing ticket (`worker_exit_code == 0`, `verify_exit_code == 0`, `failure_kind == "none"`)**:
+     - If `allowed_paths` is non-empty, verify every path in `changed_files` matches an exact file or directory prefix in `allowed_paths`; if any path is out of scope, mark the ticket `failed` with `failure_kind: "scope_violation"` and `out_of_scope_files`, keep the worktree intact (do not merge), save `.ai/queue-state.json`, and stop the queue.
+     - Otherwise run the `merge` pipeline onto `<base>`. If `merge` succeeds, mark the ticket `merged` with its commit SHA in `.ai/queue-state.json` and immediately advance to the next unblocked ticket. If `merge` returns `conflict`, mark the ticket `failed` with `failure_kind: "merge_conflict"` and `conflicts`, keep the worktree intact, save `.ai/queue-state.json`, and stop the queue.
+4. Print **strictly one compact JSON object** (≤ 30 lines) to stdout at completion and nothing else (never print per-ticket progress lines to stdout):
+
+```json
+{
+  "status": "ok",
+  "base": "<integration-branch>",
+  "total": 4,
+  "merged": ["t1", "t2", "t3", "t4"],
+  "pending": [],
+  "failed": null,
+  "rate_limit_events": 0,
+  "state_file": ".ai/queue-state.json"
+}
+```
+
+When `status == "failed"`, populate `failed` with the compact failure report (`ticket`, `failure_kind`, `worker_exit_code`, `verify_exit_code`, `session_id`, `worktree`, `changed_files`, `out_of_scope_files`, `conflicts`, `retry_after_sec`, `consecutive_429s`, `cooldown_until`, `verify_tail`, `log_file`). Exit `0` whenever the JSON summary is emitted cleanly.
+
+#### 3. `merge`
 
 Arguments: `--ticket <id>`, `--base <branch>`.
 
 Behavior:
 1. Inside `.ai/worktrees/<id>`, if there are uncommitted changes left by the Worker, stage and commit them on `worker/<id>` with message `feat(<id>): implement ticket <id>` (or skip if already committed). If `worker.co_author` is non-null in `.ai/worker.config.json`, include the trailer as a second `-m` argument: `-m "Co-authored-by: <worker.co_author>"`.
 2. Rebase `worker/<id>` onto `<base>` (or fast-forward / clean merge into `<base>`).
-3. If rebase/merge succeeds cleanly: advance `<base>` to the resulting commit, remove the worktree `.ai/worktrees/<id>`, delete the temporary branch `worker/<id>`, and print compact JSON:
+3. If rebase/merge succeeds cleanly: advance `<base>` to the resulting commit, remove the worktree `.ai/worktrees/<id>`, delete the temporary branch `worker/<id>`, update `.ai/queue-state.json` to mark `<id>` as `merged` with its commit SHA if that file tracks `<id>` (so `queue --resume` advances cleanly), and print compact JSON:
    `{"ticket":"<id>","status":"ok","base":"<branch>","commit":"<sha>","conflicts":[]}`
 4. If conflicts occur: abort the in-progress rebase/merge so the repo stays clean, keep the worktree intact for conflict resolution, and print compact JSON:
    `{"ticket":"<id>","status":"conflict","base":"<branch>","commit":null,"conflicts":["path/a","path/b"]}`
 
-#### 3. `cleanup`
+#### 4. `cleanup`
 
 Behavior:
 1. For each worktree under `.ai/worktrees/`, check for uncommitted or untracked changes (`git -C <wt> status --porcelain`) and check whether its `worker/<id>` branch has unmerged commits relative to `<base>`.
@@ -393,7 +450,7 @@ Behavior:
    - Remove only clean worktrees whose branch is already merged (or has no unique commits).
 2. Run `git worktree prune`.
 3. Delete only merged temporary `worker/*` branches (report any unmerged `worker/*` branches without force-deleting them).
-4. Remove temporary prompt files in `.ai/prompts/` (preserve `.ai/rate-limit.json` so any active cooldown survives cleanup).
+4. Remove temporary prompt files in `.ai/prompts/` — plus `.ai/queue.json` and `.ai/queue-state.json` when no unmerged worktrees were skipped (preserve `.ai/rate-limit.json` so any active cooldown survives cleanup).
 5. Print compact JSON: `{"status":"ok","removed_worktrees":[...],"skipped_dirty_worktrees":[...],"removed_branches":[...],"unmerged_branches":[...],"cleaned_prompts":true}`.
 
 ### 4.3 Run End-to-End Smoke Test
@@ -421,7 +478,7 @@ End with a concise status table and configuration summary:
 | --- | --- | --- |
 | Worker CLI & flags | OK / WARN / FAIL | `<cli> <version>`, model: `<pinned-model or dynamic-default>`, profile: `<standard|local-small>`, effort: `<default> (<levels> \| unsupported)`, resume supported: yes/no |
 | Credentials / Auth | OK / WARN / FAIL | Verified without printing secrets |
-| Default workflow | OK / WARN / FAIL | sizing `<ticket_sizing>`, `max_concurrency: <N>`, mandatory `Standards`+`Spec` review: `<true/false>`, Worker-owned fixes: `<true/false>`, cleanup + `<completion_mode>` |
+| Default workflow | OK / WARN / FAIL | sizing `<ticket_sizing>`, `max_concurrency: <N>`, `auto_start_queue: <true/false>`, notify: `<notify_policy>`, thorough review (`Standards`+`Spec`+UI): `<true/false>`, Worker-owned fixes: `<true/false>`, cleanup + `<completion_mode>` |
 | Rate-limit config | OK / WARN / FAIL | `<profile>`, interval `<N>`s, max retries `<M>`, max wait `<W>`s |
 | `.git/info/exclude` | OK / WARN / FAIL | `.ai/` excluded |
 | Runner script | OK / WARN / FAIL | `.ai/scripts/worker-runner.<ext>` |

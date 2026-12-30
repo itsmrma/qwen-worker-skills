@@ -1,29 +1,29 @@
 ---
 name: orchestrate-worker
 disable-model-invocation: true
-description: Turn a natural-language task (no pre-written spec) into a plan, sized ticket DAG, delegated Worker execution, final diff review, and PR.
+description: Turn a natural-language task (no pre-written spec) into a plan, auto-queued Worker execution, thorough final code/UI review, and PR.
 ---
 
 # Orchestrate Worker
 
 Prompt-to-PR workflow for the **Orchestrator + External Worker** architecture when you **do not** have a pre-written spec or ticket list.
 
-You describe the outcome; the **Orchestrator** does lightweight discovery, settles only critical ambiguities, sizes the smallest sensible ticket DAG, gets a fast plan confirmation when warranted, and hands execution, final review, and PR creation off to [`implement-spec-worker`](../implement-spec-worker/SKILL.md) using the local `worker-runner`.
+You describe the outcome; the **Orchestrator** does lightweight discovery, settles only critical ambiguities, sizes the smallest sensible ticket DAG, starts the entire queue automatically, and hands execution, thorough final review, and PR creation off to [`implement-spec-worker`](../implement-spec-worker/SKILL.md) using the local `worker-runner` — notifying you only at completion or on a blocking error.
 
 ## Binding Rules
 
 1. **Require local setup first**: read `.ai/worker.config.json` and confirm `runner.script` exists before planning. If missing, stop and tell the user to run `setup-spec-worker`.
-2. **Stay lean as Orchestrator**: run sequentially by default (`workflow.max_concurrency: 1`), keep all application code editing and review-finding fixes delegated to the Worker via `worker-runner` (Orchestrator edits code only as an explicit fallback after retries are exhausted), rely on compact JSON outputs (no raw logs in context), and keep every Worker prompt start-ready and compact (≤ 55–60 lines: exact files, symbols, and short contracts — never implementation code).
+2. **Stay lean & silent (`final-or-error` notifications)**: auto-start the ticket queue in one `worker-runner queue` call (`workflow.max_concurrency: 1` by default), keep all application code editing and review-finding fixes delegated to the Worker (Orchestrator edits code only as an explicit fallback after retries are exhausted), rely on compact JSON outputs (no raw logs in context), and keep every Worker prompt start-ready and compact (≤ 55–60 lines: exact files, symbols, and short contracts — never implementation code). Under `workflow.notify_policy: "final-or-error"` (the default), notify the user **only** when the entire workflow completes or on a blocking error/ambiguity — never poll in a loop and never send per-ticket progress updates or "still running" check-ins.
 3. **Size focused, balanced tickets**: avoid both micro-ticket sprawl and oversized tickets that overwhelm a local Worker — 1 ticket is valid and preferred for a small, single-concern change. Under `worker.profile == "local-small"` (or `ticket_sizing: "fine"`), cap each ticket to **1–3 coupled files** so it fits cleanly within a small local model's context and timeout budget.
 4. **Anchor every Worker prompt to `.ai/BRIEF.md`**: because there is no external spec file, `.ai/BRIEF.md` is the single source of truth for goal, acceptance criteria, non-goals, and settled decisions.
-5. **Mandatory two-axis code review & Worker-owned fixes**: once all tickets merge, always run `code-review` (`Standards` + `Spec`) on `git diff <base_branch>...HEAD` (when `workflow.mandatory_code_review` is `true`, the default) and pass `[BLOCKER]`, `[IMPORTANT]`, or real-risk findings to the local Worker for fixes.
+5. **Thorough mandatory code & UI review + Worker-owned fixes**: once all tickets merge, always run a thorough review (`Standards` + `Spec` + deep behavioral/test audit, plus UI/layout and live rendered overflow/responsiveness verification whenever UI files change) on `git diff <base_branch>...HEAD` (when `workflow.mandatory_code_review` is `true`, the default), pass `[BLOCKER]`, `[IMPORTANT]`, or real-risk findings to the local Worker for fixes, and re-verify the fixes.
 6. **Respect `completion_mode`**: run worktree cleanup, then push and open a PR (`push-pr`, default), push only (`push-only`), or stay local (`local-only`) strictly as configured in `.ai/worker.config.json`.
 
 ---
 
 ## Phase 1: Preflight & Lightweight Discovery
 
-1. **Load config**: read `.ai/worker.config.json` for `runner.invoke`, `base_branch`, `verification`, `worker` (`profile`, `cli`, `supports_resume`, `reasoning_effort`), `workflow` (`ticket_sizing`, `max_concurrency`, `tdd_mode`, `review_strategy`, `mandatory_code_review`, `fix_findings_via_worker`, `max_retries`, `completion_mode`), and `rate_limit` (if present; assume `standard` defaults otherwise). For older configs missing newer keys, default to `worker.profile: "standard"`, `worker.reasoning_effort: { supported: false, default: null, available_levels: [] }`, `ticket_sizing: "balanced"`, `max_concurrency: 1`, `mandatory_code_review: true`, and `fix_findings_via_worker: true`.
+1. **Load config**: read `.ai/worker.config.json` for `runner.invoke`, `base_branch`, `verification`, `worker` (`profile`, `cli`, `supports_resume`, `reasoning_effort`), `workflow` (`ticket_sizing`, `max_concurrency`, `auto_start_queue`, `notify_policy`, `tdd_mode`, `review_strategy`, `mandatory_code_review`, `fix_findings_via_worker`, `max_retries`, `completion_mode`), and `rate_limit` (if present; assume `standard` defaults otherwise). For older configs missing newer keys, default to `worker.profile: "standard"`, `worker.reasoning_effort: { supported: false, default: null, available_levels: [] }`, `ticket_sizing: "balanced"`, `max_concurrency: 1`, `auto_start_queue: true`, `notify_policy: "final-or-error"`, `mandatory_code_review: true`, and `fix_findings_via_worker: true`.
 2. **Check git state**: confirm you are on a clean working tree (warn and stop if unrelated uncommitted changes would pollute the integration branch).
 3. **Shell-first deterministic discovery (pay discovery once)**:
    - Run 1–2 cheap shell commands (`git ls-files` / `rg --files` on relevant directories, plus targeted `rg -n` for affected symbols, entry points, and existing test files) and inspect only key signatures plus at most **one exemplar file** per area for style/test conventions — never read entire directories or unrelated source files.
@@ -82,23 +82,13 @@ Rules for clean, balanced splits (respect `workflow.ticket_sizing` and `worker.p
    - Shared contracts, function/type signatures, seams, and invariants across tickets (never implementation bodies)
    - Narrow per-ticket `--verify` command pattern + full `verification.default_command`, and domain doc pointers (`GLOSSARY.md`, `docs/adr/`, coding standards)
 
-### 3.3 Quick plan confirmation gate
+### 3.3 Auto-start queue (pause only if configured or oversized)
 
-Present a compact summary table before dispatching any Worker:
-
-- Integration branch & `completion_mode` (default `push-pr`)
-- Ticket list (ID, summary, `depends_on`, exact target files) and `ticket_sizing` (default `balanced`, or `fine` under `local-small`)
-- Worker CLI, model (`worker.model_override` or harness default), `worker.profile` (`standard` / `local-small`), `reasoning_effort` (`default` and `available_levels`, or `unsupported`), `max_concurrency` (default `1`), `mandatory_code_review` (default `true`), `fix_findings_via_worker` (default `true`), `rate_limit.profile` / pacing, and verification command
-
-Wait for a quick confirmation **before** running Workers, **unless**:
-- The user explicitly asked to proceed autonomously (e.g., *"go ahead"*, *"skip confirmation"*, *"vai diretto"*), **or**
-- The plan is a single unambiguous ticket with low blast radius.
-
-Once confirmed, create the integration branch from `base_branch`:
-
-```text
-git checkout -b <integration-branch> <base_branch>
-```
+- **Default (`workflow.auto_start_queue: true`, ≤ 8 tickets, no unresolved Phase 2 ambiguities)**: skip any extra confirmation prompt, create the integration branch from `base_branch`, and proceed immediately and silently into Phase 4:
+  ```text
+  git checkout -b <integration-branch> <base_branch>
+  ```
+- **Pause for confirmation only when** `workflow.auto_start_queue` is `false`, or the plan exceeds safe sizing (> 8 tickets / high uncertainty). When pausing, present a compact summary table (integration branch, `completion_mode`, ticket list with `depends_on` & exact target files, Worker CLI/model/profile/`reasoning_effort`, `max_concurrency`, `rate_limit.profile`, and verification command) and create the branch once confirmed.
 
 ---
 
@@ -106,8 +96,8 @@ git checkout -b <integration-branch> <base_branch>
 
 Hand off directly to **`implement-spec-worker` starting at Phase 2** (skip its Phase 1 planning since `.ai/BRIEF.md`, `.ai/TASKS.md`, `.ai/PLAN.md`, and `<integration-branch>` are already prepared):
 
-- **Execution (Phase 2 of `implement-spec-worker`)**: dispatch unblocked frontier tickets from `.ai/TASKS.md` via `<runner.invoke> run --ticket <id> --base <integration-branch> --prompt .ai/prompts/<id>.md [--effort <level>]` (with `.ai/BRIEF.md` as the spec pointer; sequential `max_concurrency: 1` by default for low Orchestrator token cost; keep `worker.reasoning_effort.default` — usually `low` — and escalate within `available_levels` only for complex tickets when supported), enforce the JSON micro-gate (`failure_kind`, `worker_exit_code`, `verify_exit_code`, scope), merge via `merge`, and apply Phase 2.5's `rate_limit` circuit breaker, `quota_exhausted`/`auth` fail-fast, `workflow.max_retries`, and Orchestrator fallback on failures.
-- **Mandatory Final Code Review (Phase 3 of `implement-spec-worker`)**: when all tickets are merged, always run the full two-axis `code-review` (`Standards` + `Spec`) on `git diff <base_branch>...HEAD` (falling back to the equivalent direct two-axis review only if the `code-review` skill is unavailable), write `.ai/REVIEW.md` (`[BLOCKER]` / `[IMPORTANT]` / `[NIT]`), and pass `[BLOCKER]`, `[IMPORTANT]`, or real-risk findings to the local Worker via one `review-fixes` pass — the Orchestrator edits code only as an explicit fallback after retries are exhausted.
-- **Close & PR (Phase 4 of `implement-spec-worker`)**: run `<runner.invoke> cleanup`, summarize the goal, tickets, fallbacks, review outcome, and verification status, then execute `workflow.completion_mode` (`push-pr` by default, or `push-only` / `local-only`). If `push-pr`, report the PR URL and stop immediately without polling remote CI.
+- **Automatic Queue Execution (Phase 2 of `implement-spec-worker`)**: write all `.ai/prompts/<id>.md` files and `.ai/queue.json` upfront, launch `<runner.invoke> queue --manifest .ai/queue.json --base <integration-branch>` once (sequential `max_concurrency: 1` by default; `worker.reasoning_effort.default` — usually `low` — escalating within `available_levels` only for complex tickets), and stay completely silent until the queue finishes or hits a blocking error (resuming with `--resume` silently after handling any recoverable failure via Phase 2.5).
+- **Thorough Final Code & UI Review (Phase 3 of `implement-spec-worker`)**: when all tickets are merged, run a deep review (`Standards` + `Spec` + behavioral/edge-case/test audit, plus UI/layout and live rendered overflow/responsiveness checks whenever UI files change) on `git diff <base_branch>...HEAD`, write `.ai/REVIEW.md` (`[BLOCKER]` / `[IMPORTANT]` / `[NIT]`), pass `[BLOCKER]`, `[IMPORTANT]`, or real-risk findings to the local Worker via `review-fixes`, and re-verify the fixes (including visual re-check for UI findings).
+- **Close & Single Final Notification (Phase 4 of `implement-spec-worker`)**: run `<runner.invoke> cleanup`, execute `workflow.completion_mode` (`push-pr` by default, or `push-only` / `local-only`), and send **one final summary** (with PR URL when `push-pr`) before stopping immediately without polling remote CI.
 
-*(If `implement-spec-worker` is not installed in the current environment, follow the three bullets above using `.ai/worker.config.json` and the runner's `run` / `merge` / `cleanup` JSON contracts, stopping immediately on `quota_exhausted`/`auth`, dropping concurrency to `1` and avoiding `--session` or code-retry churn on `rate_limit`, omitting `--session` on `timeout`, keeping prompts start-ready at ≤ 55–60 lines with map & contracts only, and never loading raw logs.)*
+*(If `implement-spec-worker` is not installed in the current environment, follow the three bullets above using `.ai/worker.config.json` and the runner's `queue` / `run` / `merge` / `cleanup` JSON contracts, staying silent until final completion or blocking error, stopping immediately on `quota_exhausted`/`auth`, omitting `--session` on `timeout`, keeping prompts start-ready at ≤ 55–60 lines with map & contracts only, and never loading raw logs.)*
